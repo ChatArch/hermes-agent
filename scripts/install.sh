@@ -45,13 +45,20 @@ INSTALL_IN_STAGE=false
 
 while [ $# -gt 0 ]; do
     case "$1" in
+<<<<<<< ours
         --branch|-Branch|--commit|-Commit|--channel|-Channel|--dir|--hermes-home|-HermesHome|--stage|-Stage)
+=======
+        --repository|--branch|-Branch|--commit|-Commit|--dir|--hermes-home|-HermesHome|--stage|-Stage)
+>>>>>>> fork
             option="$1"
             if [ $# -lt 2 ] || [ -z "$2" ] || [[ "$2" == -* ]]; then
                 printf '%s needs a value\n' "$option" >&2
                 exit 2
             fi
             case "$option" in
+                --repository)
+                    [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "Invalid source repository" >&2; exit 2; }
+                    REPO_URL="https://github.com/$2.git" ;;
                 --branch|-Branch) BRANCH="$2" ;;
                 --commit|-Commit) INSTALL_COMMIT="$2" ;;
                 --channel|-Channel) CHANNEL="$2" ;;
@@ -69,8 +76,13 @@ while [ $# -gt 0 ]; do
         --include-desktop|-IncludeDesktop) INCLUDE_DESKTOP=true; shift ;;
         --verbose|-Verbose) VERBOSE=true; shift ;;
         -h|--help)
+<<<<<<< ours
             echo "Usage: install.sh [--channel stable|main] [--branch NAME] [--commit SHA]"
             echo "                  [--dir PATH] [--hermes-home PATH]"
+=======
+            echo "Usage: install.sh [--branch NAME] [--commit SHA] [--dir PATH]"
+            echo "                  [--hermes-home PATH] [--repository OWNER/REPO]"
+>>>>>>> fork
             echo "                  [--manifest] [--stage NAME] [--json]"
             echo "                  [--non-interactive] [--include-desktop] [--verbose]"
             echo "                  [--skip-browser] [--skip-computer-use]"

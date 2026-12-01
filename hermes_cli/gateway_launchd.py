@@ -156,8 +156,11 @@ def _launchctl_supervised_pid(label: str) -> int | None:
         result = None
     if result is not None and result.returncode == 0:
         return _gw()._parse_launchd_pid_from_list_output(result.stdout)
+    locator = getattr(_gw(), "_locate_launchd_gateway_service", None)
+    if not callable(locator):
+        return None
     try:
-        _, pid = _gw()._locate_launchd_gateway_service(label)
+        _, pid = locator(label)
         return pid
     except (subprocess.TimeoutExpired, OSError):
         return None
@@ -1032,9 +1035,10 @@ def launchd_status(deep: bool = False):
 
     # `launchctl list` exits 0 for any registered definition (even `state = not running`); only a PID proves a process.
     launchd_pid = _gw()._parse_launchd_pid_from_list_output(list_output) if service_listed else None
-    if not service_listed:
+    locator = getattr(_gw(), "_locate_launchd_gateway_service", None)
+    if not service_listed and callable(locator):
         try:
-            domain, launchd_pid = _gw()._locate_launchd_gateway_service(label)
+            domain, launchd_pid = locator(label)
             service_listed = domain is not None
         except (subprocess.TimeoutExpired, OSError):
             pass

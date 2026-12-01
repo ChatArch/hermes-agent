@@ -723,12 +723,14 @@ class GatewayTurnPersistenceMixin:
     async def _deliver_turn_response_then_limit_offer(
         self, event, source, session_entry, session_key, run_generation,
         agent_result, agent_messages, response, footer_line, intentional_silence,
+        *, fallback_session_id: Optional[str] = None,
     ):
         """``_hmwa_deliver_turn_response``, then, for a usage-window refusal, the limit offer: the limit
         sentence is the reply, and the button follows it once it lands."""
         delivered = await self._hmwa_deliver_turn_response(
             event, source, session_entry, session_key, run_generation,
             agent_result, agent_messages, response, footer_line, intentional_silence,
+            fallback_session_id=fallback_session_id,
         )
         if (delivered or agent_result.get("already_sent")) and not intentional_silence:
             self._note_bot_reply(source)
@@ -783,11 +785,20 @@ class GatewayTurnPersistenceMixin:
     async def _hmwa_deliver_turn_response(
         self, event, source, session_entry, session_key, run_generation,
         agent_result, agent_messages, response, _footer_line, _intentional_silence,
+        *, fallback_session_id: Optional[str] = None,
     ):
         """Final delivery decisions: intentional silence, voice reply, streamed-turn media/footer.
         Returns the text for the adapter to send, or ``None`` when already delivered."""
         if diagnostic_wake_muted(event):
             return None
+        if response and "MEDIA:" in response and not agent_result.get("media_already_delivered"):
+            _mat_sid = getattr(session_entry, "session_id", None) or fallback_session_id
+            _materialized = await self._materialize_media_for_delivery(
+                response, session_id=_mat_sid, session_key=session_key,
+            )
+            response = _materialized.response
+            if _materialized.failures:
+                response = self._remote_media_failure_response(response)
         # Intentional silence is a delivery decision: the [SILENT] turn stays persisted (alternation).
         if _intentional_silence:
             logger.info("Suppressing intentional silence marker for session %s", session_entry.session_id)
