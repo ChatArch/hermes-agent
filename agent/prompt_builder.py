@@ -8,6 +8,7 @@ import contextvars
 import json
 import logging
 import os
+import re
 import queue
 import sys
 import threading
@@ -909,6 +910,56 @@ def _clear_backend_probe_cache() -> None:
     _BACKEND_PROBE_CACHE.clear()
 
 
+def _task_session_id() -> str:
+    from agent.secret_scope import serves_routed_profile
+    from gateway.session_context import get_bound_session_env, get_session_env
+
+    reader = get_bound_session_env if serves_routed_profile() else get_session_env
+    return reader("HERMES_SESSION_ID", "")
+
+
+def _current_task_backend(default: str) -> str:
+    """Resolve backend for the current prompt build, honoring task overrides."""
+
+    try:
+        task_id = _task_session_id()
+    except Exception:
+        logger.debug("Task session lookup failed for backend hint", exc_info=True)
+        return default
+    if not task_id:
+        return default
+    try:
+        from tools.terminal_tool import resolve_task_overrides
+        overrides = resolve_task_overrides(task_id)
+        if overrides.get("env_type"):
+            return str(overrides["env_type"]).strip().lower() or default
+    except Exception:
+        logger.debug("Backend override lookup failed", exc_info=True)
+    return default
+
+
+def _current_task_ssh_alias() -> str:
+    """Return the safe registry alias for the current task's SSH binding."""
+    try:
+        task_id = _task_session_id()
+    except Exception:
+        logger.debug("Task session lookup failed for SSH alias hint", exc_info=True)
+        return ""
+    if not task_id:
+        return ""
+    try:
+        from tools.terminal_tool import resolve_task_overrides
+
+        raw_alias = str(resolve_task_overrides(task_id).get("ssh_alias") or "").strip()
+    except Exception:
+        logger.debug("SSH alias override lookup failed", exc_info=True)
+        return ""
+    # Only URI-safe registry aliases are rendered into the system prompt.
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", raw_alias):
+        return ""
+    return raw_alias[:128]
+
+
 def _local_host_hints() -> list[str]:
     """Host OS / home / cwd block for a local terminal backend (tools run on this host)."""
     import platform
@@ -974,6 +1025,7 @@ def _bot_screen_hint() -> str:
         from tools.bot_desktop import lease as _bd_lease, runtime as _bd_runtime
         return bot_screen_note(True, _bd_runtime.published_env().get("DISPLAY"), _bd_lease.get().holder)
     except Exception:
+        logger.debug("Bot Screen hint unavailable", exc_info=True)
         return ""
 
 
@@ -1022,9 +1074,20 @@ def build_environment_hints() -> str:
     """Execution-environment block: local backends get host OS/home/cwd; remote/sandbox
     backends get ONLY the backend's own state (the agent's tools cannot touch the host).
     WSL and embedder hints are appended."""
-    backend = (_tenv_read("TERMINAL_ENV") or "local").strip().lower()
+    backend = _current_task_backend((_tenv_read("TERMINAL_ENV") or "local").strip().lower())
     is_remote_backend = backend in _REMOTE_TERMINAL_BACKENDS or _plugin_backend_is_remote(backend)
     hints = [_remote_backend_hint(backend)] if is_remote_backend else _local_host_hints()
+    if backend == "ssh":
+        ssh_alias = _current_task_ssh_alias()
+        if ssh_alias:
+            hints.append(
+                f"Current SSH target alias: `{ssh_alias}`. To deliver a file "
+                "created on this target through the messaging gateway, use "
+                f"`MEDIA:ssh://{ssh_alias}/absolute/remote/path.ext` in the "
+                "final response (percent-encode spaces). Do not label a "
+                "remote path as `file://`; `file://` is reserved for files "
+                "on the Hermes gateway machine."
+            )
     # A host-placed Bot Screen is only reachable from a local backend (a sandboxed terminal cannot
     # open windows on the gateway host), and a sandbox-placed one is the sandbox probe's business.
     if not is_remote_backend:
@@ -1287,7 +1350,7 @@ def _scan_extra_root(root: Path, skill_files, tier: int, log_fmt: str) -> list[t
             is_compatible, frontmatter, desc = _parse_skill_file(skill_file)
             rows.append(({**_build_snapshot_entry(skill_file, root, frontmatter, desc), "tier": tier, "root": root}, is_compatible))
         except Exception as e:
-            logger.debug(log_fmt, skill_file, e)
+            logger.debug(log_fmt, skill_file, e, exc_info=True)
     return rows
 
 

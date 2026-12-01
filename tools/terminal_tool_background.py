@@ -188,6 +188,16 @@ def spawn_background_process(
         )
         result_data = {"output": "Background process started", "session_id": proc_session.id,
                        "pid": proc_session.pid, "exit_code": 0, "error": None}
+        if getattr(proc_session, "exited", False) is True:
+            result_data.update(
+                output=getattr(proc_session, "output_buffer", "") or "",
+                exit_code=proc_session.exit_code if proc_session.exit_code is not None else -1,
+                error=getattr(proc_session, "output_buffer", "") or "Background process failed to start",
+                status="error",
+                completion_reason=getattr(proc_session, "completion_reason", "failed_start"),
+                termination_source=getattr(proc_session, "termination_source", "failed_start"),
+            )
+            return json.dumps(result_data, ensure_ascii=False)
         if persist_on_release:
             result_data["persist_on_release"] = True
         if effective_cwd:

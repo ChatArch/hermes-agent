@@ -17,6 +17,7 @@ import threading
 import time
 from contextlib import suppress
 from datetime import datetime
+from importlib import import_module
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.i18n import t
@@ -1073,18 +1074,39 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             logger.warning("Native image attachment failed, falling back to text: %s", exc)
         return ctx.message
 
+    def _ssh_grant_notify_sync(self, grant_data):
+        from gateway.run import safe_schedule_threadsafe
+        ctx = self._ctx
+        adapter = ctx._status_adapter
+        adapter.pause_typing_for_chat(ctx._status_chat_id)
+        send_approval = getattr(adapter, "send_ssh_grant_approval", None)
+        if not callable(send_approval):
+            raise RuntimeError("SSH grant approval card unavailable for this adapter")
+        future = safe_schedule_threadsafe(
+            send_approval(chat_id=ctx._status_chat_id, session_key=ctx.session_key or "",
+                          alias=str(grant_data.get("alias") or ""), reason=str(grant_data.get("reason") or ""),
+                          cwd=grant_data.get("cwd") or None, metadata=ctx._status_thread_metadata),
+            ctx._loop_for_step, logger=logger, log_message="SSH approval scheduling failed")
+        if future is None:
+            raise RuntimeError("SSH approval loop unavailable")
+        result = future.result(timeout=15)
+        if not getattr(result, "success", False):
+            raise RuntimeError(str(getattr(result, "error", None) or "SSH approval send failed"))
+
     def _run_conversation_with_approval(self, agent, agent_history, observed_group_context,
                                         persist_user_message_override, persist_user_timestamp_override):
         """Run the turn with the per-session gateway approval callback registered: dangerous-command
         approval blocks the agent thread (mirrors CLI input()); the callback bridges sync→async."""
         from gateway.run import _wrap_current_message_with_observed_context
         from tools.approval import register_gateway_notify, unregister_gateway_notify
+        from tools.ssh_mode_tool import register_gateway_ssh_grant_notify, unregister_gateway_ssh_grant_notify
         from tools.approval_context import reset_current_session_key, set_current_session_key
         ctx = self._ctx
         session_key = ctx.session_key or ""
         token = set_current_session_key(session_key)
         from gateway.run_turn_runner_approval_transport import approval_transport
         register_gateway_notify(session_key, approval_transport(self))
+        register_gateway_ssh_grant_notify(session_key, self._ssh_grant_notify_sync)
         try:
             run_message = self._native_image_run_message()
             api_message = _wrap_current_message_with_observed_context(run_message, observed_group_context)
@@ -1149,6 +1171,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             return result
         finally:
             unregister_gateway_notify(session_key)
+            unregister_gateway_ssh_grant_notify(session_key)
             # Cancel pending clarify entries so blocked agent threads don't hang past the end of the
             # run (interrupt, completion, gateway shutdown). Idempotent.
             with suppress(Exception):
@@ -1456,6 +1479,16 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         runner._reasoning_config = reasoning_config
         stream_consumer, stream_delta_cb, interim_cb, want_interim = self._setup_stream_consumer(platform_key)
         turn_route = runner._resolve_turn_agent_config(ctx.message, model, runtime_kwargs, tier=service_tier)
+        from gateway.ssh_bindings import resolve_binding_task_overrides
+        from tools.terminal_tool import register_task_env_overrides, clear_task_env_overrides
+        # The approval callback imports this tool later; register it before the cache signature
+        # so a cold first turn does not spuriously invalidate the next turn's agent.
+        import_module("tools.ssh_mode_tool")
+        backend_overrides = resolve_binding_task_overrides(ctx.session_key)
+        if backend_overrides:
+            register_task_env_overrides(ctx.session_id, backend_overrides)
+        else:
+            clear_task_env_overrides(ctx.session_id)
         agent, reused_cached_agent = self._resolve_turn_agent(
             turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
         )

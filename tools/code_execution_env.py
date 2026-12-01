@@ -314,3 +314,21 @@ def _resolve_child_cwd(mode: str, staging_dir: str, task_id: str = "") -> str:
         if candidate and os.path.isdir(candidate):
             return candidate
     return staging_dir
+
+
+def _execute_remote_internal(env, command: str, **kwargs) -> dict:
+    """Run execute_code's backend-internal command without leaking cwd.
+
+    Remote backends intentionally persist ``env.cwd`` across user-visible
+    terminal/file calls.  ``execute_code`` also needs backend commands for
+    staging files, polling RPC files, running the script from a temporary
+    sandbox, and cleanup.  Those implementation details must not become the
+    session cwd for later terminal/file tools.
+    """
+    had_cwd = hasattr(env, "cwd")
+    previous_cwd = getattr(env, "cwd", None)
+    try:
+        return env.execute(command, **kwargs)
+    finally:
+        if had_cwd:
+            env.cwd = previous_cwd

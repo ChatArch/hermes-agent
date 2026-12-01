@@ -465,12 +465,12 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return None
 
     @staticmethod
-    def _is_likely_binary_bytes(sample: bytes) -> bool:
-        """Byte-layer binary detection: text iff valid UTF-8, allowing one incomplete
-        multibyte sequence at the very end (artifact of the byte-boundary cut).
-        NUL bytes or mid-stream invalid UTF-8 stay read-only so a read→edit→write
-        round-trip never rewrites undecodable bytes as U+FFFD; a file that
-        legitimately CONTAINS U+FFFD is valid UTF-8 and reads as text.
+    def _is_likely_binary_bytes(
+        sample: bytes,
+        *,
+        allow_truncated_tail: bool = True,
+    ) -> bool:
+        """Byte-layer binary detection (the boundary for the #80308 class).
 
         See #80308.
         """
@@ -482,9 +482,15 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             sample.decode("utf-8")
             return False
         except UnicodeDecodeError as exc:
-            # UTF-8 sequences are at most 4 bytes: an error starting in the
-            # last 3 bytes with a clean prefix is a boundary cut, not binary.
-            if exc.start >= len(sample) - 3:
+            # Only an actually incomplete UTF-8 sequence at a sampled boundary
+            # is text. Invalid trailing bytes such as FF are binary even though
+            # their error offset also falls in the last three bytes.
+            if (
+                allow_truncated_tail
+                and exc.reason == "unexpected end of data"
+                and exc.end == len(sample)
+                and exc.start >= len(sample) - 3
+            ):
                 try:
                     sample[: exc.start].decode("utf-8")
                     return False
@@ -492,18 +498,104 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                     pass
             return True
 
-    def _is_likely_binary(self, path: str, content_sample: str | None = None) -> bool:
-        """Legacy text-layer binary check: extension, else >30% non-printable chars."""
+    def _is_likely_binary(
+        self,
+        path: str,
+        content_sample: str | None = None,
+        *,
+        raw_utf8_status: str | None = None,
+    ) -> bool:
+        """
+        Check if a file is likely binary.
+
+        Uses extension check (fast) + content analysis (fallback).
+        """
         if has_binary_extension(path):
             return True
         if content_sample:
-            # Undecodable bytes arrive as U+FFFD ("printable", so the ratio misses
-            # them); treat as binary so a round-trip can't write back mojibake.
-            if "\ufffd" in content_sample[:1000]:
+            # Undecodable bytes: the terminal env decodes stdout with
+            # errors="replace", so any non-UTF-8 byte arrives here already
+            # turned into U+FFFD. That char is "printable" (ord 65533), so the
+            # non-printable ratio below never catches it — and returning the
+            # lossy text would let a read→edit→write round-trip silently
+            # overwrite the original bytes with mojibake.
+            #
+            # A fixed-size byte sample can also end in the middle of a valid
+            # UTF-8 character, especially for Chinese/emoji Markdown over SSH;
+            # that *also* arrives as U+FFFD even though the file is text. When
+            # the caller has a raw-byte probe proving the sample is valid UTF-8
+            # apart from a partial trailing sequence, do not classify it as
+            # binary merely because the lossy terminal text contains U+FFFD.
+            if "\ufffd" in content_sample[:1000] and raw_utf8_status != "text":
                 return True
             non_printable = sum(1 for c in content_sample[:1000] if ord(c) < 32 and c not in '\n\r\t')
             return non_printable / min(len(content_sample), 1000) > 0.30
         return False
+
+    def _raw_utf8_sample_status(
+        self,
+        path: str,
+        sample_bytes: int = 1000,
+        file_size: Optional[int] = None,
+    ) -> Optional[str]:
+        """Classify the raw byte sample before terminal decoding loses detail.
+
+        Terminal environments return decoded stdout, so a byte-oriented
+        ``head -c`` sample can contain U+FFFD for two very different reasons:
+        genuinely invalid bytes, or a valid UTF-8 multibyte character cut at
+        the sample boundary. This raw probe inspects the same leading byte
+        window as the decoded sample so binary detection can distinguish a
+        true invalid byte from a sample that merely ended mid-codepoint.
+
+        Returns ``text``, ``invalid``, ``binary``, or ``None`` when probing is
+        unavailable. ``None`` is intentionally fail-closed by callers when the
+        decoded sample contains U+FFFD.
+        """
+
+        snippet = (
+            "import pathlib, sys\n"
+            "path = pathlib.Path(sys.argv[1])\n"
+            "sample_bytes = int(sys.argv[2])\n"
+            "file_size = int(sys.argv[3])\n"
+            "if file_size < 0:\n"
+            "    file_size = path.stat().st_size\n"
+            "data = path.open('rb').read(sample_bytes)\n"
+            "if b'\\x00' in data:\n"
+            "    print('binary'); sys.exit(0)\n"
+            "try:\n"
+            "    data.decode('utf-8')\n"
+            "except UnicodeDecodeError as exc:\n"
+            "    if (\n"
+            "        exc.reason == 'unexpected end of data'\n"
+            "        and exc.end == len(data)\n"
+            "        and file_size > len(data)\n"
+            "    ):\n"
+            "        try:\n"
+            "            data[:exc.start].decode('utf-8')\n"
+            "        except UnicodeDecodeError:\n"
+            "            print('invalid')\n"
+            "        else:\n"
+            "            print('text')\n"
+            "    else:\n"
+            "        print('invalid')\n"
+            "else:\n"
+            "    print('text')\n"
+        )
+        size_arg = str(file_size if file_size is not None else -1)
+        for python_cmd in ("python3", "python"):
+            result = self._exec(
+                f"{python_cmd} -c {self._escape_shell_arg(snippet)} "
+                f"{self._escape_shell_arg(path)} "
+                f"{self._escape_shell_arg(str(int(sample_bytes)))} "
+                f"{self._escape_shell_arg(size_arg)} 2>/dev/null"
+            )
+            if result.exit_code != 0:
+                continue
+            status = _strip_terminal_fence_leaks(result.stdout).strip().splitlines()
+            if status and status[-1] in {"text", "invalid", "binary"}:
+                return status[-1]
+        return None
+
 
     def _is_image(self, path: str) -> bool:
         return os.path.splitext(path)[1].lower() in IMAGE_EXTENSIONS
@@ -706,15 +798,18 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return ReadResult(error=(f"Terminal environment unavailable: could not stat {path} "
                                  "(the sandbox may still be starting or was removed). Retry shortly."))
 
-    def _detect_binary(self, path: str) -> tuple[bool, Optional[bytes]]:
+    def _detect_binary(self, path: str, file_size: Optional[int] = None) -> tuple[bool, Optional[bytes]]:
         """``(is_binary, sample_bytes)`` — byte-layer detection when the transport
         allows (base64 sample), else the legacy text heuristic (sample is None)."""
         sample_bytes = self._sample_file_bytes(path)
         if sample_bytes is not None:
             ext_binary = has_binary_extension(path)
-            return ext_binary or self._is_likely_binary_bytes(sample_bytes), sample_bytes
+            return ext_binary or self._is_likely_binary_bytes(
+                sample_bytes, allow_truncated_tail=file_size is None or file_size > len(sample_bytes),
+            ), sample_bytes
         sample_output = _strip_terminal_fence_leaks(self._head(path, 1000).stdout)
-        return self._is_likely_binary(path, sample_output), None
+        raw_utf8_status = self._raw_utf8_sample_status(path, file_size=file_size) if "\ufffd" in sample_output[:1000] else None
+        return self._is_likely_binary(path, sample_output, raw_utf8_status=raw_utf8_status), None
 
     # UTF-16 rescue: trust a BOM first, then zero-byte PARITY (not density, so
     # mixed Latin/CJK still detects): zeros at odd indices → UTF-16 LE, at even
@@ -909,13 +1004,14 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         # text heuristic over a plain sample (one extra round-trip, shells without base64).
         sample_bytes = self._decode_base64_sample(sample_seg) if sample_rc == 0 else None
         if sample_bytes is not None:
-            is_binary = self._is_likely_binary_bytes(sample_bytes)
+            is_binary = self._is_likely_binary_bytes(sample_bytes, allow_truncated_tail=file_size > len(sample_bytes))
         else:
             logger.debug(
                 "read_file: no usable base64 sample for %s (base64 exit %s); "
                 "paying one extra round-trip for the text heuristic", path, sample_rc)
             sample_output = _strip_terminal_fence_leaks(self._head(path, 1000).stdout)
-            is_binary = self._is_likely_binary(path, sample_output)
+            raw_utf8_status = self._raw_utf8_sample_status(path, file_size=file_size) if "\ufffd" in sample_output[:1000] else None
+            is_binary = self._is_likely_binary(path, sample_output, raw_utf8_status=raw_utf8_status)
         if is_binary:
             return self._read_binary_file(path, offset, limit, file_size, sample_bytes)
 
@@ -991,7 +1087,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             with open(full, "rb") as fh:
                 sample = fh.read(1000)
                 ext_binary = has_binary_extension(path)
-                if ext_binary or self._is_likely_binary_bytes(sample):
+                if ext_binary or self._is_likely_binary_bytes(sample, allow_truncated_tail=file_size > len(sample)):
                     return self._read_binary_file(path, offset, limit, file_size, sample)
                 fh.seek(0)
                 while True:
@@ -1118,7 +1214,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return self._env_unavailable_error(path, status)
         if self._is_image(path):  # never inlined — redirect to the vision tool
             return self._image_redirect_result(file_size)
-        is_binary, sample_bytes = self._detect_binary(path)
+        is_binary, sample_bytes = self._detect_binary(path, file_size)
         if is_binary:
             return self._read_binary_file(path, offset, limit, file_size, sample_bytes)
 
@@ -1268,7 +1364,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return self._env_unavailable_error(path, status)
         if self._is_image(path):
             return ReadResult(is_image=True, is_binary=True, file_size=file_size)
-        is_binary, sample_bytes = self._detect_binary(path)
+        is_binary, sample_bytes = self._detect_binary(path, file_size)
         if is_binary:
             return ReadResult(is_binary=True, file_size=file_size, error=describe_binary_file(sample_bytes, file_size))
         if file_size > _RAW_READ_MAX_BYTES:

@@ -19,6 +19,8 @@ import/patch target): ``terminal_tool_config`` (TERMINAL_* reads, ``_quiet``),
 ``terminal_tool_result`` (foreground result post-processing).
 """
 
+import hashlib
+import re
 import json
 import logging
 import os
@@ -43,6 +45,13 @@ from tools.registry import tool_error
 from tools.terminal_tool_lifecycle import (
     _call_in_flight, _cleanup_inactive_envs, _create_configured_env,
     _evict_environment_for_task, cleanup_all_environments, ensure_task_env,
+)
+from gateway.session_context import get_session_env
+from gateway.ssh_switch_env import cached_env, projection_update_active, publish_env, retire_env, run_admitted
+from gateway.ssh_switch_state import assert_snapshot, route_from_context, runtime_config_snapshot
+from tools.terminal_tool_overrides import (
+    _BACKEND_OVERRIDE_KEYS, _SESSION_ENV_KEY_SAFE_RE, _current_session_environment_key,
+    _session_environment_key_from_raw, apply_task_env_overrides, evict_environments_for_keys,
 )
 from tools.terminal_tool_config import (
     _is_container_backend, _is_host_cwd, _is_mounted_host_cwd, _is_unusable_container_cwd,
@@ -106,7 +115,6 @@ def set_approval_callback(cb):
 def _current_session_key() -> str:
     """Active gateway/WebUI session key, or "" outside sessions (ContextVar with
     the ``get_session_env`` os.environ fallback for CLI/cron/tests)."""
-    from gateway.session_context import get_session_env
 
     return get_session_env("HERMES_SESSION_KEY", "")
 
@@ -114,7 +122,6 @@ def _current_session_key() -> str:
 def _current_session_profile() -> str:
     """Active session's Hermes profile name, or "" (same lookup discipline as
     :func:`_current_session_key`)."""
-    from gateway.session_context import get_session_env
 
     return get_session_env("HERMES_SESSION_PROFILE", "")
 
@@ -269,6 +276,13 @@ _container_aliases: dict[str, str] = {}
 _container_alias_lock = threading.Lock()
 
 
+def _cwd_record_key(session_key: Optional[str]) -> str:
+    raw = str(session_key or "default")
+    direct = _task_env_overrides.get(_qualify_task_key(raw)) or {}
+    # Only projections explicitly owned by SSH Mode alias their raw/session cwd.
+    return _qualify_task_key(str(direct.get("_ssh_switch_scope") or raw))
+
+
 def record_session_cwd(session_key: Optional[str], cwd: Optional[str]) -> None:
     """Record *cwd* as *session_key*'s working directory (after a completed
     command, or on workspace-override registration). None/empty keys collapse
@@ -276,7 +290,7 @@ def record_session_cwd(session_key: Optional[str], cwd: Optional[str]) -> None:
     qualified (:func:`_qualify_task_key`); the read/clear side qualifies identically."""
     if not isinstance(cwd, str) or not cwd.strip():
         return
-    key = _qualify_task_key(str(session_key or "default"))
+    key = _cwd_record_key(session_key)
     with _session_cwd_lock:
         if _session_cwd.get(key) != cwd:
             _session_cwd[key] = cwd
@@ -286,13 +300,13 @@ def get_session_cwd(session_key: Optional[str]) -> Optional[str]:
     """Recorded cwd for *session_key*, or None. No fallback chain on purpose:
     callers decide what an absent record means. None/empty keys read ``"default"``."""
     with _session_cwd_lock:
-        return _session_cwd.get(_qualify_task_key(str(session_key or "default")))
+        return _session_cwd.get(_cwd_record_key(session_key))
 
 
 def clear_session_cwd(session_key: str) -> None:
     """Drop a session's cwd record (session teardown)."""
     with _session_cwd_lock:
-        _session_cwd.pop(_qualify_task_key(session_key), None)
+        _session_cwd.pop(_cwd_record_key(session_key), None)
 
 
 def _sanitize_cwd_for_live_env(env: Any, new_cwd: str) -> Optional[str]:
@@ -332,17 +346,33 @@ def _sanitize_cwd_for_live_env(env: Any, new_cwd: str) -> Optional[str]:
     return None
 
 
+def evict_task_environment(task_id: str, *, environment_keys: Optional[set[str]] = None):
+    if not task_id:
+        return
+    if environment_keys is None:
+        keys = {task_id, _session_environment_key_from_raw(task_id)}
+        with _container_alias_lock:
+            is_aliased_child = task_id in _container_aliases
+        resolved = _resolve_container_task_id(task_id)
+        if not is_aliased_child and (resolved != "default" or task_id == "default"):
+            keys.add(resolved)
+    else:
+        keys = {key for key in environment_keys if key}
+    evict_environments_for_keys(task_id, keys, _active_environments, _last_activity, _env_lock)
+
+
+
 def register_task_env_overrides(task_id: str, overrides: dict[str, Any]):
     """Register per-task sandbox overrides (``docker_image``/``modal_image``/
     ``daytona_image`` or a plugin backend's ``<backend>_image``, ``env_type``,
     ``cwd``) before the agent loop runs.
 
-    A ``cwd`` override takes effect immediately: it becomes the session's
-    recorded cwd (until a ``cd`` changes it) and any live env's cwd is updated
-    too, so env-side seeding stays consistent (ACP switching project root
-    mid-session via ``session/load``). The session record keeps the RAW path
-    (host workspaces are tracked there on purpose); only the live-env write is
-    sanitized, since a host cwd can never be a container workdir.
+    Called by Atropos environments before the agent loop to configure
+    per-task sandbox settings (e.g., a custom Dockerfile for the Modal image),
+    and by gateway section-backend commands to select SSH for a session.
+
+    Keys: ``env_type``, ``ssh_*``/``ssh_alias``, ``*_image``, ``cwd`` (takes effect immediately;
+    session record keeps raw path, live-env write is sanitized).
 
     ``host_workspace`` is host-side only: a Desktop session's own folder when its ``cwd`` is left
     empty because an unmounted Docker sandbox cannot see it (project tools read it; the terminal
@@ -351,9 +381,29 @@ def register_task_env_overrides(task_id: str, overrides: dict[str, Any]):
     Keyed like ``_session_cwd`` — routed-profile qualified (:func:`_qualify_task_key`) — so two
     profiles registering the same task id never read each other's image/cwd (#123989).
     """
-    _task_env_overrides[_qualify_task_key(task_id)] = overrides
+    previous = _task_env_overrides.get(_qualify_task_key(task_id)) or {}
+    next_overrides = dict(overrides or {})
+    _task_env_overrides[_qualify_task_key(task_id)] = next_overrides
 
-    new_cwd = overrides.get("cwd")
+    backend_keys = set(previous.keys()) | set(next_overrides.keys())
+    if backend_keys & _BACKEND_OVERRIDE_KEYS:
+        previous_backend = {key: previous.get(key) for key in _BACKEND_OVERRIDE_KEYS}
+        next_backend = {key: next_overrides.get(key) for key in _BACKEND_OVERRIDE_KEYS}
+        if previous_backend != next_backend:
+            if projection_update_active():
+                clear_session_cwd(task_id)
+                if next_overrides.get("cwd"):
+                    record_session_cwd(task_id, next_overrides["cwd"])
+            evict_task_environment(
+                task_id,
+                environment_keys={
+                    _qualify_task_key(task_id),
+                    _qualify_task_key(_session_environment_key_from_raw(task_id)),
+                },
+            )
+            return
+
+    new_cwd = next_overrides.get("cwd")
     if isinstance(new_cwd, str) and new_cwd.strip():
         record_session_cwd(task_id, new_cwd)
         # Live env may be cached under the raw task_id (per-session surfaces)
@@ -361,10 +411,11 @@ def register_task_env_overrides(task_id: str, overrides: dict[str, Any]):
         # a CWD-only override (which collapses to "default") still finds it.
         from tools.environments.sandbox_scope import hosted_scope
         container_id = _resolve_container_task_id(task_id)
+        session_container_id = _session_environment_key_from_raw(task_id)
         with _env_lock:
-            # A hosted scope's only environment is its sandbox; a raw task id may name anyone's.
-            env = (_active_environments.get(container_id) if hosted_scope() is not None
-                   else _active_environments.get(task_id) or _active_environments.get(container_id))
+            env = (_active_environments.get(container_id) if hosted_scope() is not None else
+                   _active_environments.get(task_id) or _active_environments.get(container_id)
+                   or _active_environments.get(session_container_id))
         if env is not None and getattr(env, "cwd", None) is not None:
             sanitized = _sanitize_cwd_for_live_env(env, new_cwd)
             if sanitized is not None:
@@ -372,8 +423,20 @@ def register_task_env_overrides(task_id: str, overrides: dict[str, Any]):
 
 
 def clear_task_env_overrides(task_id: str):
-    """Drop a task's overrides, cwd record and container alias (rollout cleanup)."""
-    _task_env_overrides.pop(_qualify_task_key(task_id), None)
+    """
+    Clear environment overrides for a task after rollout completes.
+
+    Called during cleanup to avoid stale entries accumulating.
+    """
+    previous = _task_env_overrides.pop(_qualify_task_key(task_id), None) or {}
+    if set(previous.keys()) & _BACKEND_OVERRIDE_KEYS:
+        evict_task_environment(
+            task_id,
+            environment_keys={
+                _qualify_task_key(task_id),
+                _qualify_task_key(_session_environment_key_from_raw(task_id)),
+            },
+        )
     clear_session_cwd(task_id)
     with _container_alias_lock:
         _container_aliases.pop(task_id, None)
@@ -423,6 +486,7 @@ def _has_isolation_overrides(task_id: Optional[str]) -> bool:
     container creation so the two can't drift."""
     overrides = _task_env_overrides.get(_qualify_task_key(task_id)) if task_id else None
     return bool(overrides and any(_is_isolation_override_key(str(key)) for key in overrides))
+
 
 
 @dataclass(frozen=True)
@@ -592,7 +656,7 @@ def _resolve_container_task_id(task_id: Optional[str]) -> str:
     if not session_key:
         return _sessionless_container_key(scope.docker_profile_scoped)
     if not scope.docker_profile_scoped:
-        return _qualify_task_key(f"session:{session_key}")
+        return _qualify_task_key(_session_environment_key_from_raw(session_key))
     return _workspace_container_key(profile_container_key(_container_profile()), task_id)
 
 
@@ -600,7 +664,6 @@ def workspace_key_for(cwd: str) -> str:
     """The ``:ws:`` digest of a host workspace: computed ONCE when the session binds it
     (``gateway.session_policy.bind_turn_workspace``), so container keying never depends on live
     filesystem state at lookup time."""
-    import hashlib
     resolved = os.path.realpath(os.path.expanduser(cwd))
     return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
 
@@ -644,14 +707,17 @@ def _workspace_container_key(base: str, task_id: Optional[str]) -> str:
 
 
 def resolve_task_overrides(task_id: Optional[str]) -> dict[str, Any]:
-    """Return the env overrides for *task_id*, raw key first then collapsed.
+    """Return the env overrides for *task_id*, raw key first then resolved key.
 
-    ``register_task_env_overrides`` writes under the *raw* task/session id, but
-    a CWD-only override collapses (:func:`_resolve_container_task_id`) to the
-    shared ``"default"`` container. Callers must therefore read the raw id
-    FIRST and only fall back to the collapsed container id, or the originating
-    session's override is silently dropped. Single source of that lookup so
-    the terminal and file layers can't drift apart.
+    ``register_task_env_overrides`` writes under the *raw* task/session id.  The
+    resolved environment key may be a hard-isolated raw task id, a backend-safe
+    session key (``session-<slug>-<hash>``), or the historical ``default`` key for
+    non-session CLI work.  Callers that need overrides (terminal command setup,
+    file-tool cwd resolution, code_execution backend selection) must therefore
+    read the raw id FIRST and only fall back to the resolved environment id, or
+    the originating session's override can be silently dropped. This is the
+    single source of that lookup so the terminal, file, and code layers can't
+    drift apart.
     """
     from tools.environments.sandbox_scope import hosted_scope
     raw = task_id or "default"
@@ -659,11 +725,32 @@ def resolve_task_overrides(task_id: Optional[str]) -> dict[str, Any]:
         # The collapsed id is the agent's bare sandbox key, which only an unscoped registration
         # could have written: a hosted agent reads only overrides registered under its own scope.
         return _task_env_overrides.get(_qualify_task_key(raw)) or {}
-    return (
-        _task_env_overrides.get(_qualify_task_key(raw))
-        or _task_env_overrides.get(_resolve_container_task_id(raw))
-        or {}
-    )
+    selected = route_from_context(raw, _task_env_overrides.get(_qualify_task_key(raw)))
+    if selected is not None:
+        return selected
+    keys = [_qualify_task_key(raw), _resolve_container_task_id(raw),
+            _qualify_task_key(_session_environment_key_from_raw(raw))]
+    try:
+
+        current_session_key = get_session_env("HERMES_SESSION_KEY", "")
+    except Exception:
+        logger.debug("Session context lookup failed", exc_info=True)
+        current_session_key = os.getenv("HERMES_SESSION_KEY", "")
+    if current_session_key:
+        keys.extend([
+            _qualify_task_key(current_session_key),
+            _qualify_task_key(_session_environment_key_from_raw(current_session_key)),
+        ])
+
+    seen = set()
+    for key in keys:
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        overrides = _task_env_overrides.get(key)
+        if overrides:
+            return overrides
+    return {}
 
 
 # Backends that take an image, keyed to the override/config key carrying it.
@@ -935,8 +1022,11 @@ def _get_env_config() -> dict[str, Any]:
         "ssh_user": _tenv("TERMINAL_SSH_USER", ""),
         "ssh_port": _parse_env_var("TERMINAL_SSH_PORT", "22"),
         "ssh_key": _tenv("TERMINAL_SSH_KEY", ""),
-        # Exported env carries across commands (cwd always does). SSH follows
-        # terminal.persistent_shell; local has its own knob. Both default on.
+        "ssh_identities_only": _tenv("TERMINAL_SSH_IDENTITIES_ONLY", "auto").lower() in {"true", "1", "yes", "on", "auto"},
+        "ssh_known_hosts": _tenv("TERMINAL_SSH_KNOWN_HOSTS", ""),
+        "ssh_host_key_policy": _tenv("TERMINAL_SSH_HOST_KEY_POLICY", "accept-new"),
+        # Persistent shell: SSH defaults to the config-level persistent_shell
+        # setting; local is always opt-in. Per-backend env vars override.
         "ssh_persistent": _tenv_bool(
             "TERMINAL_SSH_PERSISTENT", _tenv("TERMINAL_PERSISTENT_SHELL", "true"),
         ),
@@ -959,6 +1049,7 @@ def _get_env_config() -> dict[str, Any]:
         "docker_shared_container_key": _tenv("TERMINAL_DOCKER_SHARED_CONTAINER_KEY", "").strip(),
         "docker_orphan_reaper": _tenv_bool("TERMINAL_DOCKER_ORPHAN_REAPER", "true"),
     }
+
 
 
 def _cleanup_thread_worker():
@@ -1244,6 +1335,7 @@ class _ExecPlan:
     # Set when a foreground call asked for more than FOREGROUND_MAX_TIMEOUT and was promoted to a
     # tracked background process instead of being refused (the requested seconds, for the note).
     promoted_from_foreground_timeout: Optional[int] = None
+    ssh_route_snapshot: Any = None
     # Set when a foreground `cmd &` (the trailing `&` its only backgrounding) is run as
     # terminal(command="cmd", background=true) instead of being refused: the command to run.
     auto_background_command: Optional[str] = None
@@ -1273,7 +1365,8 @@ def _plan_execution(
             f"Invalid command: expected string, got {type(command).__name__}", status="error",
         ))
 
-    config = _get_env_config()
+    overrides = {} if _host_local else resolve_task_overrides(task_id)
+    config, route_snapshot = runtime_config_snapshot(task_id, overrides, _get_env_config())
     env_type = "local" if _host_local else config["env_type"]
 
     # Fail closed under a refusal scope: the routed profile's terminal
@@ -1294,11 +1387,12 @@ def _plan_execution(
     # Per-task overrides (RL/benchmark envs, ACP workspace cwd) win over
     # the global env-var config; ``resolve_task_overrides`` reads the raw
     # task id first, then the collapsed container id.
-    overrides = resolve_task_overrides(task_id)
     image = _select_image(env_type, overrides, config)
 
     cwd = coerce_ssh_remote_cwd(
         overrides.get("cwd") or get_session_cwd(task_id) or config["cwd"], env_type)
+    if route_snapshot is not None:
+        cwd = config["cwd"]
     host_cwd = _resolve_task_host_cwd(config, task_id)
     # config["cwd"] was sanitized for container backends in _get_env_config
     # but an override / session record is raw: a host path would reach
@@ -1345,6 +1439,7 @@ def _plan_execution(
         config=config, env_type=env_type, effective_task_id=effective_task_id,
         image=image, cwd=cwd, host_cwd=host_cwd, effective_timeout=timeout or config["timeout"],
         promoted_from_foreground_timeout=promoted, auto_background_command=auto_bg,
+        ssh_route_snapshot=route_snapshot,
     )
 
 
@@ -1380,9 +1475,15 @@ def _acquire_env(plan: _ExecPlan, task_id: Optional[str]) -> Any:
     """
     _start_cleanup_thread()
     env_type, eff = plan.env_type, plan.effective_task_id
+    snapshot = plan.ssh_route_snapshot
 
-    with _env_lock:
-        env: Any = _lookup_active_env(eff, task_id)
+    def current_env():
+        if snapshot is not None:
+            return cached_env(snapshot, _active_environments, _last_activity, _env_lock, (eff, task_id))
+        with _env_lock:
+            return _lookup_active_env(eff, task_id)
+
+    env: Any = current_env()
     if env is not None:
         return env
 
@@ -1390,8 +1491,7 @@ def _acquire_env(plan: _ExecPlan, task_id: Optional[str]) -> Any:
         task_lock = _creation_locks.setdefault(eff, threading.Lock())
 
     with task_lock:
-        with _env_lock:
-            env = _lookup_active_env(eff, task_id)
+        env = current_env()
         if env is not None:
             return env
 
@@ -1407,9 +1507,7 @@ def _acquire_env(plan: _ExecPlan, task_id: Optional[str]) -> Any:
                 status="disabled",
             ))
 
-        with _env_lock:
-            _active_environments[eff] = new_env
-            _last_activity[eff] = time.time()
+        publish_env(snapshot, new_env, _active_environments, _last_activity, _env_lock, eff)
         logger.info("%s environment ready for task %s", env_type, eff[:8])
         return new_env
 
@@ -1489,6 +1587,7 @@ def _run_foreground(
         command=command, result=result, env=env, env_type=env_type, effective_task_id=eff,
         task_id=task_id, session_id=session_id, session_key=cwd_key, workdir=workdir,
         command_cwd=command_cwd, approval_note=approval_note,
+        route_snapshot=plan.ssh_route_snapshot,
     )
 
 
@@ -1673,14 +1772,14 @@ def terminal_tool(
             # Pre-exec security checks (floors + dangerous command detection);
             # force=True means the user already confirmed.
             verdict = _run_approval_guards(command, env_type, plan.config, force=force)
-
+            assert_snapshot(plan.ssh_route_snapshot)
             pty_disabled = pty and _command_requires_pipe_stdin(command)
             if plan.promoted_from_foreground_timeout is not None:
                 # Promotion implies notify_on_complete; watch_patterns is a background-only flag the
                 # caller could not have meant for a foreground call, and the two are exclusive anyway.
                 background, notify_on_complete, watch_patterns = True, True, None
             if background:
-                result = spawn_background_process(
+                result = run_admitted(plan.ssh_route_snapshot, env, spawn_background_process,
                     command=command, env=env, env_type=env_type, effective_task_id=effective_task_id,
                     task_id=task_id, session_key=session_key, cwd_key=cwd_key, workdir=workdir, cwd=cwd,
                     mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd,
@@ -1695,7 +1794,7 @@ def terminal_tool(
                 if plan.promoted_from_foreground_timeout is not None:
                     result = _with_promoted_note(result, plan.promoted_from_foreground_timeout)
                 return _metered(None if _host_local else plan, result)
-            return _metered(None if _host_local else plan, _run_foreground(
+            return _metered(None if _host_local else plan, run_admitted(plan.ssh_route_snapshot, env, _run_foreground,
                 command, env, plan,
                 task_id=task_id, session_id=session_id, session_key=session_key, cwd_key=cwd_key,
                 workdir=workdir, approval_note=verdict.note, clear_interrupt=verdict.approved_run,

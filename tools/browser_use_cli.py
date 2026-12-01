@@ -6,6 +6,8 @@ The harness speaks CDP to whatever ``browser.session`` resolved for the call: an
 (real profile, Lightpanda, or the packaged Chromium started by ``browser.launcher``).
 """
 
+from tools.browser_use_cli_remote import browser_exec_ssh, effective_browser_backend
+from tools.browser_use_cli_result import render_exec_result
 import contextlib
 import contextvars
 import functools
@@ -58,37 +60,31 @@ _CLOUD_BROWSER_SENTINEL = "_HERMES_BU_CLOUD_BROWSER"
 # SAME tab. Steering each onto a tab it created prevents clobbering. Runs once per daemon (marker keyed by
 # BU_NAME + daemon pid).
 _OWN_TAB_PREAMBLE = """\
-# hermes: pin this named session to its own tab (once per daemon process)
+# hermes: own a fresh tab before executing any user action
 def _hermes_ensure_own_tab():
-    import os as _os, tempfile as _tf
-    _name = _os.environ.get("BU_NAME", "default")
+    import os as _os
     try:
-        # Key the marker by the daemon's pid so a daemon restart (which
-        # re-attaches to the first shared page) re-pins automatically,
-        # while agent-driven tab switches mid-session are left alone.
         from browser_harness import _ipc as _bipc
-        _dpid = _bipc.pid_path(_name).read_text().strip() or "0"
-    except Exception:
-        _dpid = "0"
-    _uid = _os.getuid() if hasattr(_os, "getuid") else 0
-    _marker = _os.path.join(
-        _tf.gettempdir(), "hermes-bu-owntab-%s-%s-%s" % (_uid, _name, _dpid)
-    )
-    if _os.path.exists(_marker):
-        return
-    try:
-        # Force a fresh target: new_tab() would REUSE a blank current tab,
-        # which is exactly the tab a sibling daemon may also hold.
+        _name = _os.environ.get("BU_NAME", "default")
+        _pid_path = _bipc.pid_path(_name)
+        _dpid = _pid_path.read_text().strip()
+        if not _dpid.isdigit() or int(_dpid) <= 0:
+            raise RuntimeError("daemon identity is unavailable")
+        # The IPC directory is private; a public temp marker must not authorize a tab.
+        _marker = _pid_path.with_name("hermes-own-tab-%s-%s.marker" % (_name, _dpid))
+        if _marker.is_file():
+            return
         _tid = cdp("Target.createTarget", url="about:blank").get("targetId")
-        if _tid:
-            switch_tab(_tid)
-    except Exception:
-        pass  # best-effort: worst case is pre-fix behavior
-    try:
-        # Shared temp root + predictable name: never truncate through a planted symlink.
-        _os.close(_os.open(_marker, _os.O_WRONLY | _os.O_CREAT | getattr(_os, "O_NOFOLLOW", 0), 0o600))
-    except OSError:
-        pass
+        if not isinstance(_tid, str) or not _tid:
+            raise RuntimeError("target creation returned no id")
+        switch_tab(_tid)
+        if current_tab().get("targetId") != _tid:
+            raise RuntimeError("target switch was not confirmed")
+        _fd = _os.open(_marker, _os.O_WRONLY | _os.O_CREAT | _os.O_EXCL | getattr(_os, "O_NOFOLLOW", 0), 0o600)
+        with _os.fdopen(_fd, "w") as _marker_file:
+            _marker_file.write(_tid)
+    except Exception as _exc:
+        raise RuntimeError("hermes_browser_isolation_failed: user code was not executed") from _exc
 _hermes_ensure_own_tab()
 del _hermes_ensure_own_tab
 """
@@ -800,6 +796,9 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     route_key = _backend_cache_key(task_id, session)
     local_sidecar = verdict.local_sidecar if _URL_RE.search(code) else _exec_route_is_sidecar.get(route_key, False)
 
+    if effective_browser_backend(task_id) == "ssh":
+        return browser_exec_ssh(code, session, _clamp_timeout(timeout_s), task_id, local)
+
     cmd = _find_cli()
     if not cmd:
         return tool_error("browser-harness is missing from Hermes's Python environment. "
@@ -880,30 +879,7 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
         return tool_result(dispatched)
     proc = dispatched["proc"]
 
-    # browser_vault fill registers injected values with this forced model-egress
-    # boundary. Preserve raw stdout only for screenshot-path detection below.
-    result = {
-        "success": proc.returncode == 0,
-        "exit_code": proc.returncode,
-        "output": redact_sensitive_text(proc.stdout, force=True),
-    }
-    if workspace:
-        result["workspace"] = workspace
-    if session:
-        result["session"] = session
-    result.update(_take_real_profile_note(route_key))
-    stderr = redact_sensitive_text((proc.stderr or "").strip(), force=True)
-    if len(stderr) > _STDERR_CAP_CHARS:
-        stderr = stderr[:_STDERR_CAP_CHARS] + "\n… (stderr truncated)"
-    if stderr:
-        result["stderr"] = stderr
-    screenshot = _find_screenshot(proc.stdout, started)
-    if screenshot:
-        result["screenshot_path"] = screenshot
-        native = _native_screenshot_result(result, screenshot)
-        if native is not None:
-            return native
-    return tool_result(result)
+    return render_exec_result(proc, workspace=workspace, session=session, route_key=route_key, started=started)
 
 
 _HEADER_BASE = (

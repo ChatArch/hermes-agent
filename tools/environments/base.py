@@ -298,6 +298,10 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
     # Snapshot creation timeout (override for slow cold-starts).
     _snapshot_timeout: int = 30
 
+    # Subclasses that can copy a backend file onto the gateway host override
+    # materialize_file() and opt in here. This is infrastructure-only; it does
+    # not add a model-facing tool.
+    supports_file_materialization: bool = False
     # Re-dump exported env into the snapshot after each command (see __init__).
     _persist_env: bool = True
 
@@ -333,6 +337,24 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         """
         return "/tmp"  # no-tmp: ok — sandbox-side (remote container) temp dir, not the host
 
+    def materialize_file(
+        self,
+        source_path: str,
+        destination_path: str | Path,
+        *,
+        max_bytes: int,
+        timeout: int,
+        require_recent_seconds: float | None = None,
+    ) -> dict:
+        """Copy one backend file to the gateway host.
+
+        Remote backends opt in explicitly. The default fails closed so delivery
+        code never assumes that a path is shared across filesystems.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support host file materialization"
+        )
+
     def __init__(self, cwd: str, timeout: int, env: dict | None = None, persist_env: bool = True):
         self.cwd = cwd
         self.timeout = timeout
@@ -349,6 +371,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         self._pipe_marker = _pipe_marker(self._session_id)
         self._cwd_fallback_marker = _cwd_fallback_marker(self._session_id)
         self._snapshot_ready = False
+        self._persist_session_state = True
         self._snapshot_passthrough_names: set[str] = set()
         # True when login bash is unusable (e.g. broken Git-for-Windows startup)
         # so execute() must fall back to non-login ``bash -c``, not ``bash -l``.
@@ -688,7 +711,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         the environment is shared, so a housekeeping command run from ``/`` (the background
         poller) must never expose ``/`` to a concurrent file op, even briefly."""
         self._parse_cwd_marker(result)
-        if move_session and result.get("cwd_observed"):
+        if move_session and getattr(self, "_persist_session_state", True) and result.get("cwd_observed"):
             self.cwd = result["cwd"]
 
     def _parse_cwd_marker(self, result: dict):
