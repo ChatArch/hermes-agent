@@ -35,7 +35,7 @@ function tryExec(argv, opts) {
 }
 
 export function fromCI(env = process.env) {
-  const sha = env.GITHUB_SHA
+  const sha = env.DESKTOP_SOURCE_COMMIT || env.GITHUB_SHA
   if (!sha) return null
   const branch = env.GITHUB_REF_NAME || env.GITHUB_HEAD_REF || null
   return {
@@ -113,6 +113,17 @@ export function resolveStamp({
 
 export function isFallbackCommit(commit) {
   return typeof commit === "string" && /^0{7,40}$/.test(commit)
+}
+
+export function resolveRepository({ env = process.env, repoRoot = REPO_ROOT, execFn = tryExec } = {}) {
+  const remote = execFn(["git", "remote", "get-url", "origin"], { cwd: repoRoot })
+  const fromRemote = remote?.match(/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+\/[^/]+?)(?:\.git)?\/?$/)?.[1]
+  const repository = env.DESKTOP_SOURCE_REPOSITORY || env.GITHUB_REPOSITORY || fromRemote ||
+    JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")).repository.url.match(/github\.com\/([^/]+\/[^/]+?)\.git$/)?.[1]
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(repository)) {
+    throw new Error("Cannot resolve a safe GitHub source repository for the desktop stamp")
+  }
+  return repository
 }
 
 /** Qualify desktop CLI files before the immutable runtime paths are baked.
@@ -194,6 +205,8 @@ function main() {
     ? stageDesktopLaunchers(join(OUT_DIR, 'agent-payload'))
     : null
   const built = buildStampPayload(stamp, process.env, process.platform, payload)
+  built.repository = resolveRepository()
+  built.version = process.env.DESKTOP_RELEASE_VERSION || JSON.parse(readFileSync(join(DESKTOP_ROOT, "package.json"), "utf8")).version
   writeDesktopStamp(OUT_DIR, built)
   console.log(
     "[write-build-stamp] wrote " +
@@ -211,6 +224,10 @@ function main() {
  */
 export function buildStampPayload(stamp, env = process.env, platform = process.platform, payload = null) {
   const variant = (env.HERMES_DESKTOP_VARIANT || "").trim()
+  const legacyVersion = env.DESKTOP_RELEASE_VERSION || null
+  if (legacyVersion && !/^\d+\.\d+\.\d+$/.test(legacyVersion)) {
+    throw new Error('Invalid desktop release version')
+  }
   const channelBuild = channelBuildRequest(env)
   if (channelBuild && (stamp.commit !== channelBuild.commit || stamp.dirty)) throw new Error('Channel build identity does not match stamp')
   const commitBuild = env.HERMES_BUILD_COMMIT || null
@@ -237,7 +254,7 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
     dirty: stamp.dirty,
     source: channelBuild ? 'channel-build' : commitBuild ? 'commit-build' : stamp.source,
     commitDate: stamp.commitDate ?? null,
-    baseVersion: channelBuild?.sourceVersion ?? stamp.baseVersion ?? version?.split('-')[0] ?? null,
+    baseVersion: legacyVersion ?? channelBuild?.sourceVersion ?? stamp.baseVersion ?? version?.split('-')[0] ?? null,
     displayVersion: channelBuild
       ? `${channelBuild.sourceVersion} (${channelBuild.channel} #${channelBuild.sequence}, ${channelBuild.commit.slice(0, 7)})`
       : stamp.displayVersion ?? version,
@@ -270,6 +287,7 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
   }
   return {
     ...base,
+    ...(legacyVersion ? { version: legacyVersion } : {}),
     payload: variant === "store" ? "bundled" : variant || "bootstrap",
     distribution: "desktop-app",
 

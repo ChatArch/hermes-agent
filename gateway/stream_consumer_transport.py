@@ -534,9 +534,10 @@ class StreamTransportMixin:
 
     async def _edit_existing(self, text: str, *, finalize: bool, is_turn_final: bool) -> bool:
         """Edit the live preview (or replace it via fresh-final when finalizing)."""
+        prefers_fresh = self._adapter_prefers_fresh_final(text)
         # REQUIRES_EDIT_FINALIZE adapters need the finalize=True edit even when
-        # unchanged; everyone else short-circuits.
-        if text == self._last_sent_text and not (finalize and self._adapter_requires_finalize):
+        # unchanged; fresh-final adapters also change its position at completion.
+        if text == self._last_sent_text and not (finalize and (self._adapter_requires_finalize or prefers_fresh)):
             return True
         # Fresh-final: replace a long-lived preview with a fresh message, or whenever
         # the adapter prefers it (Telegram's send path renders richer markdown).  An
@@ -546,7 +547,6 @@ class StreamTransportMixin:
         has_prefers_hook = (
             hasattr(type(self.adapter), "prefers_fresh_final_streaming")
             or "prefers_fresh_final_streaming" in getattr(self.adapter, "__dict__", {}))
-        prefers_fresh = self._adapter_prefers_fresh_final(text)  # probed every edit (hook contract)
         if finalize and (
             prefers_fresh or (not has_prefers_hook and self._should_send_fresh_final())
         ) and await self._try_fresh_final(text, is_turn_final=is_turn_final):

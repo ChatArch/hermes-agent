@@ -83,6 +83,16 @@ class CommandDef:
 VALID_BUSY_POLICIES: frozenset[str] = frozenset({"dispatch", "reject", "interrupt_then_dispatch"})
 
 
+from chatarch_custom.gateway.local_features import (
+    active_session_bypass_commands as _chatarch_active_session_bypass_commands,
+    command_defs as _chatarch_command_defs,
+)
+
+
+# ---------------------------------------------------------------------------
+# Central registry -- single source of truth
+# ---------------------------------------------------------------------------
+
 COMMAND_REGISTRY: list[CommandDef] = [
     # Session
     CommandDef("start", "Acknowledge platform start pings without a reply", "Session",
@@ -91,7 +101,9 @@ COMMAND_REGISTRY: list[CommandDef] = [
                aliases=("reset",), args_hint="[name]",
                busy_policy="interrupt_then_dispatch", busy_handler="new"),
     CommandDef("topic", "Enable or inspect Telegram DM topic sessions", "Session",
-               gateway_only=True, args_hint="[off|help|session-id]", desktop="messaging"),
+               gateway_only=True, args_hint="[off|help|session-id]", desktop="messaging",
+               busy_policy="dispatch"),
+    *_chatarch_command_defs(CommandDef),
     CommandDef("clear", "Clear screen and start a new session", "Session",
                cli_only=True, desktop="terminal"),
     CommandDef("redraw", "Force a full UI repaint (recovers from terminal drift)", "Session",
@@ -117,6 +129,9 @@ COMMAND_REGISTRY: list[CommandDef] = [
                subcommands=("new", "list", "prune"), desktop="terminal"),
     CommandDef("compress", "Compress conversation context (add 'here [N]' to keep recent N turns; --preview shows what would happen)", "Session",
                aliases=("compact",), args_hint="[here [N] | focus topic | --preview|--dry-run]"),
+    CommandDef("compress-local", "Rescue-compress context with deterministic local fallback (no LLM summary)", "Session",
+               gateway_only=True,
+               args_hint="[here [N] | focus topic | --preview|--dry-run]"),
     CommandDef("rollback", "List or restore filesystem checkpoints (restores keep your hand-edits; --all overrides)", "Session",
                args_hint="[number] [--all]"),
     CommandDef("backup", "State snapshots and shareable profile archives (snapshot, export, import)", "Session",
@@ -148,6 +163,9 @@ COMMAND_REGISTRY: list[CommandDef] = [
                aliases=("q",), args_hint="[<prompt>|list|edit N <prompt>|rm N|move A B|clear]",
                subcommands=("list", "edit", "rm", "move", "clear", "add"),
                busy_policy="dispatch", busy_handler="queue"),
+    CommandDef("interrupt", "Interrupt the active run, or send the prompt normally when idle", "Session",
+               gateway_only=True, args_hint="<prompt>",
+               busy_policy="dispatch", busy_handler="interrupt"),
     CommandDef("steer", "Inject a message after the next tool call without interrupting", "Session",
                aliases=("s",), args_hint="<prompt>", busy_policy="dispatch", busy_handler="steer"),
     CommandDef("goal", "Set a standing goal Hermes works on across turns until achieved", "Session",
@@ -265,8 +283,9 @@ COMMAND_REGISTRY: list[CommandDef] = [
                "Tools & Skills", args_hint="<what to learn from>"),
     CommandDef("init", "Generate or update AGENTS.md project instructions from a repo scan",
                "Tools & Skills", args_hint="[notes]"),
-    CommandDef("cron", "Manage scheduled tasks", "Tools & Skills",
-               cli_only=True, args_hint="[subcommand]",
+    CommandDef("cron", "Manage scheduled tasks (gateway: read-only list)", "Tools & Skills",
+               args_hint="[subcommand]", busy_policy="dispatch",
+               execute="gateway_cron",
                subcommands=("list", "add", "create", "edit", "pause", "resume", "run", "remove"),
                desktop="terminal"),
     CommandDef("suggestions", "Review suggested automations (accept/dismiss)",
@@ -543,7 +562,11 @@ def is_command_on_input(name: str | None) -> bool:
 # under its historical name for introspection/tests; the real bypass set is
 # every resolvable command (see should_bypass_active_session).
 ACTIVE_SESSION_BYPASS_COMMANDS: frozenset[str] = frozenset(
-    cmd.name for cmd in COMMAND_REGISTRY if cmd.busy_policy != "reject")
+    name
+    for cmd in COMMAND_REGISTRY
+    if cmd.busy_policy != "reject"
+    for name in (cmd.name, *cmd.aliases)
+)
 
 
 def is_interrupt_then_dispatch(command_name: str | None) -> bool:

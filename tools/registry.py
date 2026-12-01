@@ -116,6 +116,7 @@ _TOOL_MODULES: tuple[str, ...] = (
     "tools.setup_beat_tool",
     "tools.skill_manager_tool",
     "tools.skills_tool",
+    "tools.ssh_mode_tool",
     "tools.terminal_tool",
     "tools.tip_tool",
     "tools.todo_tool",

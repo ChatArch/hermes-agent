@@ -297,7 +297,9 @@ def gate_manifest(
     if manifest.source == "bundled":
         # Bundled backends auto-load; selection among them is ``<category>.provider`` config.
         if manifest.kind == "backend":
-            return ManifestGate("load_now")
+            # An eager backend with declared plugin prerequisites must join the
+            # dependency-ordered pass instead of running before those plugins.
+            return ManifestGate("load" if manifest.requires_plugins else "load_now")
         # Bundled platforms register LAZILY: eagerly importing ~20 heavy SDKs added seconds to every `hermes`
         # invocation. A deferred loader keeps every platform available on first use.
         if manifest.kind == "platform":

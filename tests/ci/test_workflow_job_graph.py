@@ -66,6 +66,9 @@ def test_no_workflow_runs_from_a_tag_push():
         # This nightly canary also gates releases with dedicated spend-capped keys.
         if filename == "live-providers.yml" and push == {"tags": ["v*"]}:
             continue
+        # ChatArch desktop release workflow is intentionally tag-driven on CalVer release tags.
+        if filename == "desktop-release.yml" and push == {"tags": ["v[0-9][0-9][0-9][0-9].*"]}:
+            continue
         if not isinstance(push, dict) or not ({"branches", "branches-ignore"} & set(push)) or {"tags", "tags-ignore"} & set(push):
             violations.append(filename)
     assert not violations, "tag-triggered workflows: " + ", ".join(violations)

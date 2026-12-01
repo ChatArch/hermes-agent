@@ -9,10 +9,12 @@ keys. Clarity upscaling is strictly per-call opt-in: default-on degraded text/CJ
 import json
 import logging
 import os
+from pathlib import Path
 import datetime
 import threading
 import uuid
 from typing import Any, Dict, Optional
+
 
 # Imported lazily by _load_fal_client() (~64 ms on every CLI cold start); a test-monkeypatched
 # value short-circuits the loader.
@@ -306,7 +308,7 @@ def _active_terminal_env(task_id: str | None):
         return None
 
 
-def _agent_cache_base_for_env(env: Any) -> str | None:
+def _agent_cache_base_for_env(env: Any, task_id: str | None = None) -> str | None:
     if env is not None:
         # Optional extension hook: an environment may expose its own agent-visible cache root.
         explicit = getattr(env, "agent_visible_cache_base", None)
@@ -322,8 +324,9 @@ def _agent_cache_base_for_env(env: Any) -> str | None:
             return f"{str(remote_home).rstrip('/')}/.hermes"
         if env.__class__.__name__ in _CONTAINER_HOME_ENVS:
             return "/root/.hermes"
-    from tools.terminal_scope import terminal_env
-    backend = (terminal_env("TERMINAL_ENV") or "local").strip().lower()
+    from tools.terminal_tool import _get_env_config, apply_task_env_overrides, resolve_task_overrides  # health: allow PLC0415 -- breaks tools import cycle
+    config = apply_task_env_overrides(_get_env_config(), resolve_task_overrides(task_id))
+    backend = str(config["env_type"]).strip().lower()
     return _CACHE_BASE_BY_BACKEND.get(backend)
 
 
@@ -340,7 +343,18 @@ def _postprocess_image_generate_result(raw: str, task_id: str | None = None) -> 
     if not isinstance(image, str) or not _looks_like_absolute_file_path(image):
         return raw
     env = _active_terminal_env(task_id)
-    cache_base = _agent_cache_base_for_env(env)
+    from tools.terminal_tool import _get_env_config, apply_task_env_overrides, resolve_task_overrides  # health: allow PLC0415 -- breaks tools import cycle
+    config = apply_task_env_overrides(_get_env_config(), resolve_task_overrides(task_id))
+    if config["env_type"] == "ssh" and getattr(env, "_sync_manager", None) is None:
+        # SSH has no shared cache mount and does not sync Hermes state by default.
+        # Keep an explicit gateway resource instead of advertising a phantom remote file.
+        resource = Path(image).absolute().as_uri()
+        payload.setdefault("host_image", image)
+        payload["image_resource"] = resource
+        payload["media_tag"] = f"MEDIA:{resource}"
+        payload.pop("agent_visible_image", None)
+        return json.dumps(payload, ensure_ascii=False)
+    cache_base = _agent_cache_base_for_env(env, task_id)
     if not cache_base:
         return raw
     try:
@@ -389,7 +403,7 @@ _FAL_INLINE_BUDGET = 3_500_000
 def _inline_local_sources(sources: list) -> list:
     """Local paths become ``data:`` URLs through the guarded resolver (credential-read guard,
     image sniff) on every terminal backend; URLs and ``data:`` URLs pass through untouched."""
-    from tools.image_source import ImageResolutionError, resolve_local_source_to_data_url
+    from tools.image_source import ImageResolutionError, resolve_local_source_to_data_url  # health: allow PLC0415 -- breaks tools import cycle
     try:
         return [run_async(resolve_local_source_to_data_url(s, None)) for s in sources]
     except ImageResolutionError as exc:
@@ -685,7 +699,8 @@ def _declared_controls(provider, controls: Optional[dict[str, Any]]) -> Optional
         return None
     try:
         declared = (provider.capabilities() or {}).get("creative_controls") or ()
-    except Exception:
+    except Exception as exc:
+        logger.warning("Creative-control metadata unavailable", exc_info=exc)
         return None
     return {name: value for name, value in controls.items() if name in declared} or None
 
@@ -805,14 +820,15 @@ def _confine_source_images(image_url, reference_image_urls, task_id, *, permitte
     through; on the local backend only a path that misses by an invisible character is rewritten to
     its on-disk spelling. Returns ``(image_url, reference_image_urls, error_json_or_None)``.
     """
-    from tools.image_source import _is_local_terminal_backend, local_source_spelling
-    if _is_local_terminal_backend():  # never in a hosted scope, whose sources are its sandbox's
+    from tools.image_source import _is_local_terminal_backend, local_source_spelling  # health: allow PLC0415 -- breaks tools import cycle
+    if _is_local_terminal_backend(task_id):  # never in a hosted scope, whose sources are its sandbox's
         # Providers open local paths themselves: hand them the on-disk spelling of a name the
         # model retyped with a plain space (macOS screenshot names carry U+202F before AM/PM).
         if isinstance(reference_image_urls, (list, tuple)):
             reference_image_urls = [local_source_spelling(r) for r in reference_image_urls]
         return local_source_spelling(image_url), reference_image_urls, None
-    from tools.image_source import ImageResolutionError, resolve_local_source_to_data_url
+    from model_tools import _run_async  # health: allow PLC0415 -- lazy image_source import
+    from tools.image_source import ImageResolutionError, resolve_local_source_to_data_url  # health: allow PLC0415 -- breaks tools import cycle
 
     def resolve(ref):
         return run_async(resolve_local_source_to_data_url(ref, task_id, permitted=permitted))

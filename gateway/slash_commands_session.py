@@ -795,15 +795,15 @@ class GatewaySessionCommandsMixin:
 
     # --------------------------------------------------------------------- /compress
 
-    async def _handle_compress_command(self, event: MessageEvent) -> str:
+    async def _handle_compress_command(self, event: MessageEvent, *, local_fallback_only: bool = False) -> str:
         """Profile-scoping wrapper around manual /compress: multiplexed gateways resolve credentials
         through the fail-closed per-profile secret scope, which slash dispatch (unlike ``_run_agent``)
         does not install — unscoped, /compress would raise ``UnscopedSecretError``."""
         if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
-            return await self._handle_compress_command_inner(event)
+            return await self._handle_compress_command_inner(event, local_fallback_only=local_fallback_only)
         from gateway.run import _profile_runtime_scope
         with _profile_runtime_scope(self._resolve_profile_home_for_source(event.source)):
-            return await self._handle_compress_command_inner(event)
+            return await self._handle_compress_command_inner(event, local_fallback_only=local_fallback_only)
 
     async def _compress_codex_app_server_session(self, session_key: str, session_id: str) -> str:
         """Manual /compress for codex_app_server sessions: compacts the LIVE cached agent's
@@ -828,7 +828,7 @@ class GatewaySessionCommandsMixin:
             return t("gateway.compress.codex_compacted")
         return t("gateway.compress.codex_incomplete")
 
-    async def _handle_compress_command_inner(self, event: MessageEvent) -> str:
+    async def _handle_compress_command_inner(self, event: MessageEvent, *, local_fallback_only: bool = False) -> str:
         """Handle /compress -- manually compress conversation context; ``/compress <focus>`` tells
         the summariser what to preserve. Flags/positional forms are parsed by the shared core."""
         from agent.conversation_compression_manual import MIN_MESSAGES, parse_compress_args
@@ -842,6 +842,7 @@ class GatewaySessionCommandsMixin:
         if not history or len(history) < MIN_MESSAGES:
             return t("gateway.compress.not_enough")
         request = parse_compress_args(event.get_command_args() or "")
+        request.local_fallback_only = local_fallback_only
         _agg_note = t("gateway.compress.aggressive_unsupported") if request.aggressive else ""
         if request.aggressive and not request.preview:
             return _agg_note
@@ -858,6 +859,8 @@ class GatewaySessionCommandsMixin:
         """Build a temporary agent, run the shared compress core, persist, and describe the outcome."""
         from agent.conversation_compression import finalize_context_engine_compression_notification
         from agent.conversation_compression_manual import compress_now, render_compress_result
+
+        local_fallback_only = request.local_fallback_only
         from gateway.run import _platform_config_key
 
         session_key = self._session_key_for_source(source)
@@ -866,10 +869,12 @@ class GatewaySessionCommandsMixin:
         platform_key = _platform_config_key(source.platform) if source.platform else None
         model, runtime_kwargs = self._resolve_session_agent_runtime(source=source, session_key=session_key)
         if str(runtime_kwargs.get("api_mode") or "").lower() == "codex_app_server":
+            if local_fallback_only:
+                return t("gateway.compress.failed", error="Local compression is unsupported for native Codex app-server sessions")
             # Context lives in the server-side thread of the LIVE cached agent; a temporary agent
             # has none (and finally-eviction would destroy the real context).
             return await self._compress_codex_app_server_session(session_key, session_entry.session_id)
-        if not runtime_kwargs.get("api_key"):
+        if not local_fallback_only and not runtime_kwargs.get("api_key"):
             return t("gateway.compress.no_provider")
         # FULL transcript (tool results included), like auto-compress: user/assistant-only starves
         # tool-result pruning and can trip the protect-first/last early-return.
@@ -904,7 +909,10 @@ class GatewaySessionCommandsMixin:
             # Off-loop + bounded: teardown can block on subprocess/network/SQLite.
             await self._cleanup_agent_resources_off_loop(tmp_agent, context="manual compression",
                                                          session_key=session_key)
-        return "\n".join(_manual_compression_reply_lines(summary, compressor, request.focus_topic))
+        lines = _manual_compression_reply_lines(summary, compressor, request.focus_topic)
+        if local_fallback_only:
+            lines.append(t("gateway.compress.local_fallback_used"))
+        return "\n".join(lines)
 
     async def _build_manual_compression_agent(self, session_id: str, model, runtime_kwargs: dict):
         """Build the throwaway AIAgent that performs a manual /compress rewrite of *session_id*."""

@@ -60,6 +60,9 @@ export interface ChannelBuildRequest {
 
 /** Mirrors the build stamp with the PM builder's completed launch contract. */
 export interface InstallStamp {
+  /** Fork release provenance, baked into the immutable artifact. */
+  repository?: string
+  version?: string
   schemaVersion: number
   commit: string | null
   commitDate: number | null

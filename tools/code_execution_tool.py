@@ -11,8 +11,11 @@ per-call script ship, tool calls as request files polled via env.execute()
 scrubbing, interpreter/cwd), tools/code_execution_rpc.py (RPC servers).
 """
 
+from gateway.ssh_switch_env import cached_env, publish_env
+from gateway.ssh_switch_state import assert_snapshot, runtime_config_snapshot
 import json
 import logging
+from tools.code_execution_env import _execute_remote_internal
 import os
 import re
 import secrets
@@ -40,6 +43,7 @@ logger = logging.getLogger(__name__)
 SANDBOX_ALLOWED_TOOLS = frozenset([
     "web_search", "web_extract", "read_file", "write_file", "search_files", "patch", "terminal",
 ])
+
 
 # Resource limit defaults (overridable via config.yaml → code_execution.*)
 DEFAULT_TIMEOUT = 300        # 5 minutes
@@ -416,27 +420,25 @@ def _get_or_create_env(task_id: str):
         _active_environments, _env_lock, _get_env_config, _last_activity,
         _start_cleanup_thread, _creation_locks, _creation_locks_lock, _task_env_overrides,
         _resolve_container_task_id, _resolve_task_host_cwd, _is_container_backend, _select_image,
+        resolve_task_overrides, apply_task_env_overrides,
     )
+    selected_overrides = resolve_task_overrides(task_id)
+    config, snapshot = runtime_config_snapshot(task_id, selected_overrides, _get_env_config())
     effective_task_id = _resolve_container_task_id(task_id)
     from tools.environments.sandbox_scope import admit_env
     def _cached():
-        with _env_lock:
-            env = admit_env(_active_environments.get(effective_task_id))
-            if env is not None:
-                _last_activity[effective_task_id] = time.time()
-        return env
+        return admit_env(cached_env(snapshot, _active_environments, _last_activity, _env_lock, (effective_task_id,)))
     env = _cached()
     if env is not None:
-        return env, _get_env_config()["env_type"]
+        return env, config["env_type"]
     with _creation_locks_lock:
         task_lock = _creation_locks.setdefault(effective_task_id, threading.Lock())
     with task_lock:
         env = _cached()
         if env is not None:
-            return env, _get_env_config()["env_type"]
-        config = _get_env_config()
+            return env, config["env_type"]
+        overrides = selected_overrides
         env_type = config["env_type"]
-        overrides = _task_env_overrides.get(effective_task_id, {})
         container_config = None
         if _is_container_backend(env_type):
             # Shared shaper: execute_code's own key subset dropped docker_extra_args / docker_forward_env /
@@ -446,15 +448,13 @@ def _get_or_create_env(task_id: str):
                      env_type, effective_task_id[:8])
         env = _create_environment(
             env_type=env_type, image=_select_image(env_type, overrides, config),
-            cwd=overrides.get("cwd") or config["cwd"], timeout=config["timeout"],
+            cwd=config["cwd"], timeout=config["timeout"],
             ssh_config=_ssh_config_from_config(config) if env_type == "ssh" else None,
             container_config=container_config,
             local_config=_local_config_from_config(config) if env_type == "local" else None,
             task_id=effective_task_id, host_cwd=_resolve_task_host_cwd(config, task_id),
         )
-        with _env_lock:
-            _active_environments[effective_task_id] = env
-            _last_activity[effective_task_id] = time.time()
+        publish_env(snapshot, env, _active_environments, _last_activity, _env_lock, effective_task_id)
         _start_cleanup_thread()
         logger.info("%s environment ready for execute_code task %s",
                      env_type, effective_task_id[:8])
@@ -637,7 +637,7 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
             env, sandbox_dir, "sandbox.env", "exec python3 script.py",
             rpc_dir=f"{sandbox_dir}/rpc", rpc_token=rpc_token)
         logger.info("Executing code on %s backend (task %s)...", env_type, effective_task_id[:8])
-        script_result = env.execute(launch_cmd, timeout=timeout)
+        script_result = _execute_remote_internal(env, launch_cmd, timeout=timeout)
         stdout_text = script_result.get("output", "") or ""
         exit_code = script_result.get("returncode", -1)
         # Backend exit codes: 124 = timeout wrapper, 130 = SIGINT.
@@ -649,7 +649,7 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
         if rpc_thread is not None:
             rpc_thread.join(timeout=5)
         try:
-            env.execute(f"rm -rf {quoted_sandbox_dir}", cwd="/", timeout=15)
+            _execute_remote_internal(env, f"rm -rf {quoted_sandbox_dir}", cwd="/", timeout=15)
         except Exception:
             logger.debug("Failed to clean up remote sandbox %s", sandbox_dir)
     result = _remote_result(status, stdout_text, exec_start,
@@ -684,7 +684,7 @@ def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[l
     with _call_in_flight(_resolve_container_task_id(effective_task_id)):
         exec_start = time.monotonic()
         try:
-            py_check = env.execute("command -v python3 >/dev/null 2>&1 && echo OK", cwd="/", timeout=15)
+            py_check = _execute_remote_internal(env, "command -v python3 >/dev/null 2>&1 && echo OK", cwd="/", timeout=15)
             if "OK" not in py_check.get("output", ""):
                 return _error_result(f"Python 3 is not available in the {env_type} terminal "
                                      "environment. Install Python to use execute_code with remote backends.")
@@ -768,8 +768,21 @@ def execute_code(
         from tools.code_execution_lifecycle import lifecycle_guard_rejection
         if (_rejection := lifecycle_guard_rejection(code)) is not None:
             return tool_error(_rejection)
-    from tools.terminal_tool import _get_env_config, _docker_has_host_access
-    _env_config = _get_env_config()
+    # Dispatch: remote backends use file-based RPC, local uses UDS. Use the
+    # *effective* backend after section/session SSH overrides, not only the
+    # process-global TERMINAL_ENV config; otherwise SSH Mode would still run
+    # top-level execute_code locally while nested terminal/file tools route to
+    # the SSH target.
+    from tools.terminal_tool import (  # health: allow PLC0415 -- lazy tool lookup
+        _get_env_config,
+        _docker_has_host_access,
+        apply_task_env_overrides,
+        resolve_task_overrides,
+    )
+    _env_config = apply_task_env_overrides(
+        _get_env_config(),
+        resolve_task_overrides(task_id),
+    )
     env_type = _env_config["env_type"]
     # Arbitrary Python never passes through terminal()/DANGEROUS_PATTERNS, so guard the whole
     # script before either dispatch path spawns it — in this (tool-executor) thread, which holds

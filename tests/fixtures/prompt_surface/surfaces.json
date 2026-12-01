@@ -3,9 +3,9 @@
     "prompt_tokens": {
       "context": 134,
       "stable": 1829,
-      "volatile": 1268
+      "volatile": 1290
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 9717,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -20,6 +20,7 @@
       "skill_manage",
       "skill_view",
       "skills_list",
+      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -34,9 +35,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1225,
-      "volatile": 1268
+      "volatile": 1290
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 9717,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -51,6 +52,7 @@
       "skill_manage",
       "skill_view",
       "skills_list",
+      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -65,9 +67,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1646,
-      "volatile": 1266
+      "volatile": 1289
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 9717,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -82,6 +84,7 @@
       "skill_manage",
       "skill_view",
       "skills_list",
+      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -96,9 +99,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 2420,
-      "volatile": 1264
+      "volatile": 1286
     },
-    "tool_tokens": 9597,
+    "tool_tokens": 9871,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -113,6 +116,7 @@
       "skill_manage",
       "skill_view",
       "skills_list",
+      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -127,9 +131,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1225,
-      "volatile": 1268
+      "volatile": 1290
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 9717,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -144,6 +148,7 @@
       "skill_manage",
       "skill_view",
       "skills_list",
+      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -158,9 +163,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1211,
-      "volatile": 1268
+      "volatile": 1290
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 9717,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -175,6 +180,7 @@
       "skill_manage",
       "skill_view",
       "skills_list",
+      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -189,9 +195,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1495,
-      "volatile": 1269
+      "volatile": 1291
     },
-    "tool_tokens": 10100,
+    "tool_tokens": 10373,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -207,6 +213,7 @@
       "skill_manage",
       "skill_view",
       "skills_list",
+      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -221,9 +228,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1244,
-      "volatile": 1269
+      "volatile": 1291
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 9717,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -238,6 +245,7 @@
       "skill_manage",
       "skill_view",
       "skills_list",
+      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -252,9 +260,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1330,
-      "volatile": 1269
+      "volatile": 1291
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 9717,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -269,6 +277,7 @@
       "skill_manage",
       "skill_view",
       "skills_list",
+      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",

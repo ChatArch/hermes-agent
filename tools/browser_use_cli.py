@@ -780,6 +780,20 @@ def _no_code_error(code: str) -> Optional[str]:
     return None
 
 
+def _prepare_local_browser_exec(session: str) -> tuple[Optional[list[str]], dict[str, str], Optional[str]]:
+    cmd = _find_cli()
+    if not cmd:
+        return None, {}, ("browser-harness is missing from Hermes's Python environment. "
+                          "Run `hermes update` to re-sync it.")
+    env = _base_subprocess_env()
+    if session:
+        if not _SESSION_RE.match(session):
+            return None, {}, (f"Invalid session name {session!r}: use 1-64 letters, digits, "
+                              "dashes, or underscores (e.g. 'r7k2').")
+        env["BU_NAME"] = session
+    return cmd, env, None
+
+
 def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT_S,
                  task_id: Optional[str] = None, local: bool = False):
     """Run Python code through the browser-use CLI, and return its output"""
@@ -800,17 +814,13 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     route_key = _backend_cache_key(task_id, session)
     local_sidecar = verdict.local_sidecar if _URL_RE.search(code) else _exec_route_is_sidecar.get(route_key, False)
 
-    cmd = _find_cli()
-    if not cmd:
-        return tool_error("browser-harness is missing from Hermes's Python environment. "
-                          "Run `hermes update` to re-sync it.")
+    from tools.browser_use_cli_remote import browser_exec_ssh, effective_browser_backend  # health: allow PLC0415 -- breaks tools import cycle
+    if effective_browser_backend(task_id) == "ssh":
+        return browser_exec_ssh(code, session, _clamp_timeout(timeout_s), task_id, local)
 
-    env = _base_subprocess_env()
-    if session:
-        if not _SESSION_RE.match(session):
-            return tool_error(f"Invalid session name {session!r}: use 1-64 letters, digits, "
-                              "dashes, or underscores (e.g. 'r7k2').")
-        env["BU_NAME"] = session
+    cmd, env, setup_err = _prepare_local_browser_exec(session)
+    if setup_err:
+        return tool_error(setup_err)
     env, route_err, local_sidecar, generation = _route_exec_current(
         env, session, task_id, bool(local), local_sidecar, route_key)
     if route_err:

@@ -36,6 +36,10 @@ class TurnState:
     # token for their own generation, so a displaced turn's unwind frees only its own lease and
     # never a successor's (an evicted turn and its replacement may both hold one briefly).
     lease_tokens: dict[int, Any] = field(default_factory=dict)
+    # A displaced turn keeps its local transcript fence until the executor has released
+    # the durable row lease. These survive clear() just like lease_tokens.
+    lease_worker_done: dict[int, Any] = field(default_factory=dict)
+    lease_release_pending: set[int] = field(default_factory=set)
     # Agents taken out of the cache while this turn still ran them (a one-turn ``model_override``
     # agent): ``_release_running_agent_state`` releases them once the slot clears.
     retired_agents: list[Any] = field(default_factory=list)

@@ -133,6 +133,7 @@ function selectedPlatform(args) {
 
 /** @param {string[]} args @param {{ spawn?: typeof spawnSync }} [options] @returns {number} */
 export function runElectronBuilder(args, { spawn = spawnSync } = {}) {
+  args = withoutPublishFlags(args)
   const validateOnly = args.includes('--validate-only')
   args = args.filter(arg => arg !== '--validate-only')
   const manifest = takeOption(args, '--prepared')
@@ -174,6 +175,37 @@ function sourceFormats(args) {
   const formats = args.filter(arg => ['dmg', 'zip', 'msix', 'AppImage', 'deb', 'rpm'].includes(arg))
   const platform = selectedPlatform(args)
   return formats.length ? formats : platform === 'darwin' ? ['dmg', 'zip'] : platform === 'win32' ? ['msix'] : ['AppImage']
+}
+
+export function withoutPublishFlags(callerArgs) {
+  const args = []
+  for (let index = 0; index < callerArgs.length; index++) {
+    const argument = callerArgs[index]
+    if (argument === "--") {
+      args.push(...callerArgs.slice(index))
+      break
+    }
+    if (argument === "-pd" || argument.startsWith("-pd=")) {
+      args.push(argument === "-pd" ? "--prepackaged" : `--prepackaged=${argument.slice(4)}`)
+      continue
+    }
+    const publish = /^(?:--publish|--p|-p)(?:=(.*))?$/.exec(argument)
+    const platformPublish = /^-([mwl]+)p(?:=(.*))?$/.exec(argument)
+    if (publish || platformPublish) {
+      const inlineValue = publish ? publish[1] : platformPublish[2]
+      const policy = inlineValue === undefined ? callerArgs[++index] : inlineValue
+      if (policy !== "never") {
+        throw new Error("Only --publish never is allowed; publishing belongs to the separate release job")
+      }
+      if (platformPublish) args.push(`-${platformPublish[1]}`)
+      continue
+    }
+    if (/^--(?:no-)?(?:publish|p)(?:[.=]|$)/.test(argument) || /^-[A-Za-z]*p[A-Za-z]*(?:=|$)/.test(argument)) {
+      throw new Error("Only --publish never is allowed; unsupported publish flag")
+    }
+    args.push(argument)
+  }
+  return args
 }
 
 if (isMain(import.meta.url)) process.exitCode = runElectronBuilder(process.argv.slice(2))

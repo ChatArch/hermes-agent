@@ -669,6 +669,21 @@ class GatewaySlashCommandsMixin(
         return self._telegramized_command_reply(
             event, _execute("help", args=args if paged else "", options=options).text)
 
+    async def _handle_cron_command(self, event: MessageEvent) -> str:
+        """Handle gateway /cron — read-only cron job listing."""
+        from hermes_cli.slash_exec import CommandContext, execute_command
+
+        reply = execute_command(
+            "cron",
+            CommandContext(
+                surface="gateway",
+                args=event.get_command_args(),
+                options={"max_chars": 3800},
+            ),
+        )
+        return reply.text
+
+
     async def _handle_set_home_command(self, event: MessageEvent) -> str:
         """Handle /sethome command -- set the current chat as the platform's home channel."""
         from gateway.run import _home_target_env_var, _home_thread_env_var

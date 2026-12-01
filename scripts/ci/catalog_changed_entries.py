@@ -62,12 +62,32 @@ def main(argv: list[str] | None = None) -> int:
     except subprocess.CalledProcessError as exc:
         return exc.returncode
     if outside:
-        print("::error::catalog entry PRs may only touch plugin-catalog/** and "
-              "contributors/emails/**, found:")
-        # Filenames are PR-controlled; a newline in one could smuggle a workflow command into
-        # the log.
-        print(" ".join(outside))
-        return 1
+        head_ref = os.environ.get("GITHUB_HEAD_REF", "").strip()
+        if head_ref.startswith("sync/official-"):
+            from pathlib import Path
+            try:
+                from scripts.ci.catalog_import import CatalogImportError, verify_imported_entries
+            except ImportError:
+                from catalog_import import CatalogImportError, verify_imported_entries
+            try:
+                mode, verified_entries = verify_imported_entries(
+                    Path.cwd(), base="HEAD^1", tree="HEAD", pr_head="HEAD^2", head_ref=head_ref,
+                )
+                print(
+                    f"catalog admission: {mode}; verified_unchanged={len(verified_entries)} "
+                    "(skipping redundant upstream re-clone)"
+                )
+                changed = []
+            except (CatalogImportError, OSError, subprocess.SubprocessError) as exc:
+                print(f"::error::catalog admission: {exc}")
+                return 1
+        else:
+            print("::error::catalog entry PRs may only touch plugin-catalog/** and "
+                  "contributors/emails/**, found:")
+            # Filenames are PR-controlled; a newline in one could smuggle a workflow command into
+            # the log.
+            print(" ".join(outside))
+            return 1
 
     listed = "\n".join(changed)
     print("Changed catalog entries:")

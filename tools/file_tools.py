@@ -31,6 +31,7 @@ from tools import file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from tools.file_tools_paths import (
+    _file_tool_paths_for_task, _is_remote_backend_task, _remote_display_path_for_task,
     _expand_tilde, _hosted_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
     _resolve_path_for_task)
 from tools.file_tools_write_guards import (
@@ -44,6 +45,9 @@ from tools.file_tools_read_tracking import (
     _mark_full_write_baseline, _mark_verification_stale, _note_read_coverage, _note_read_served, _patch_failure_lock,
     _patch_failure_tracker, _read_tracker, _read_tracker_lock, _record_not_found,
     _record_patch_failure, _reset_patch_failures, _task_data, _update_read_timestamp, is_programmatic_read)
+
+from gateway.ssh_switch_env import cached_env, publish_env
+from gateway.ssh_switch_state import assert_snapshot, runtime_config_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -267,16 +271,19 @@ def _create_terminal_env_for_file_ops(raw_task_id: str, task_id: str):
     from tools.terminal_tool_config import _is_container_backend, coerce_ssh_remote_cwd
     from tools.terminal_tool import (
         _create_configured_env, _get_env_config, _is_mounted_host_cwd, _is_unusable_container_cwd,
-        _resolve_task_host_cwd, _select_image, get_session_cwd, resolve_task_overrides)
+        _resolve_task_host_cwd, _select_image, get_session_cwd, resolve_task_overrides,
+        apply_task_env_overrides)
 
-    config = _get_env_config()
-    env_type = config["env_type"]
     overrides = resolve_task_overrides(raw_task_id)
+    config, snapshot = runtime_config_snapshot(raw_task_id, overrides, _get_env_config())
+    env_type = config["env_type"]
     try:
         recorded_cwd = get_session_cwd(raw_task_id)
     except Exception:
         recorded_cwd = None
     cwd = coerce_ssh_remote_cwd(overrides.get("cwd") or recorded_cwd or config["cwd"], env_type)
+    if snapshot is not None:
+        cwd = config["cwd"]
     # Re-apply the container cwd guard: a gateway/TUI/ACP override is a raw HOST
     # path and ``docker run -w <host-path>`` makes search_files & co silently
     # return nothing. Valid in-container overrides (/workspace, /root) pass.
@@ -320,12 +327,21 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
         get_session_cwd, record_session_cwd)
 
     raw_task_id = task_id or "default"
+    from tools.terminal_tool import _get_env_config, resolve_task_overrides  # health: allow PLC0415 -- avoids file_tools/terminal_tool cycle
+    _config, snapshot = runtime_config_snapshot(raw_task_id, resolve_task_overrides(raw_task_id), _get_env_config())
     task_id = _resolve_container_task_id(raw_task_id)
 
     # Fast path: cached AND the environment is still alive (cleanup thread may have killed it).
     with _file_ops_lock:
         cached = _file_ops_cache.get(task_id)
+    if snapshot is not None:
+        current = cached_env(snapshot, _active_environments, _last_activity, _env_lock, (task_id,))
+        if cached is not None and (getattr(cached, "_hermes_ssh_snapshot", None) != snapshot
+                                   or getattr(cached, "_hermes_ssh_env", None) is not current):
+            clear_file_ops_cache(task_id)
+            cached = None
     if cached is not None:
+        assert_snapshot(snapshot)
         with _env_lock:
             if task_id in _active_environments:
                 _last_activity[task_id] = time.time()
@@ -353,19 +369,18 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
 
     with task_lock:
         # Double-check: another thread may have created it while we waited.
-        with _env_lock:
-            terminal_env = admit_env(_active_environments.get(task_id))
-            if terminal_env is not None:
-                _last_activity[task_id] = time.time()
+        terminal_env = admit_env(cached_env(snapshot, _active_environments, _last_activity, _env_lock, (task_id,)))
         if terminal_env is None:
             env_type, terminal_env = _create_terminal_env_for_file_ops(raw_task_id, task_id)
-            with _env_lock:
-                _active_environments[task_id] = terminal_env
-                _last_activity[task_id] = time.time()
+            publish_env(snapshot, terminal_env, _active_environments, _last_activity, _env_lock, task_id)
             _start_cleanup_thread()
             logger.info("%s environment ready for task %s", env_type, task_id[:8])
 
     file_ops = ShellFileOperations(terminal_env)
+    assert_snapshot(snapshot)
+    if snapshot is not None:
+        file_ops._hermes_ssh_snapshot = snapshot
+        file_ops._hermes_ssh_env = terminal_env
     with _file_ops_lock:
         _file_ops_cache[task_id] = file_ops
     return file_ops
@@ -581,7 +596,7 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
         count, dedup = _note_read_served(task_data, dedup_key, path, offset, limit)
         task_data["read_history"].add((path, offset, limit))
         try:
-            if _on_host(resolved_str):
+            if not _is_remote_backend_task(task_id) and _on_host(resolved_str):
                 _mtime_now = os.path.getmtime(resolved_str)
                 task_data.setdefault("read_timestamps", {})[resolved_str] = _mtime_now
         except OSError:
@@ -681,7 +696,10 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
                 f"Cannot read '{path}': this is a device file that would "
                 "block or produce infinite output.")
 
-        _resolved = PurePosixPath(path) if unanchored else _resolve_path_for_task(path, task_id)
+        is_remote_backend = _is_remote_backend_task(task_id)
+        _resolved = (PurePosixPath(path) if unanchored else
+                     Path(_remote_display_path_for_task(path, task_id)) if is_remote_backend else
+                     _resolve_path_for_task(path, task_id))
 
         # A read on a FIFO/socket blocks until the exec timeout: a self-shipped DoS.
         if _file_ops_uses_host_paths(_get_file_ops(task_id)):
@@ -709,7 +727,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
 
         # The extension is a claim, so this message names only the extension;
         # the content-sniffing path names the actual magic-byte type.
-        if has_binary_extension(str(_resolved)):
+        if not is_remote_backend and has_binary_extension(str(_resolved)):
             return tool_error(
                 f"Cannot read binary file '{path}' ({_resolved.suffix.lower()}). "
                 "Use vision_analyze for images, or terminal to inspect binary files.")
@@ -719,7 +737,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         if cached_not_found is not None:
             return cached_not_found
         file_ops = _get_file_ops(task_id)
-        read_path = resolved_str if _file_ops_uses_host_paths(file_ops) else path
+        read_path = resolved_str if _file_ops_uses_host_paths(file_ops) and not is_remote_backend else path
         offset = tail_offset(file_ops, read_path, tail, offset)
 
         # Dedup: identical (path, offset, limit) on an unchanged file returns a
@@ -728,7 +746,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         task_data, cached_version, content_served_in_generation = _dedup_lookup(task_id, dedup_key)
         # Same rule as skill_view: the review fork shares the parent's task_id and its
         # read-before-write guard needs a real read, which the stub path never records (#95976).
-        version_before = _file_metadata(resolved_str) if _file_ops_uses_host_paths(file_ops) else None
+        version_before = _file_metadata(resolved_str) if (_file_ops_uses_host_paths(file_ops) and not is_remote_backend) else None
         if (cached_version is not None and not is_background_review()
                 and version_before == cached_version and content_served_in_generation):
             return _dedup_stub_or_block(task_data, dedup_key, path)
@@ -818,6 +836,8 @@ def _resolve_or_none(filepath: str, task_id: str, *, entry: bool = False) -> str
     """Task-resolved path string, or None when resolution fails for any reason.
     ``entry``: keep a symlink in the last component (``_resolve_entry_for_task``)."""
     try:
+        if _is_remote_backend_task(task_id):
+            return _file_tool_paths_for_task(filepath, task_id)[0]
         return str((_resolve_entry_for_task if entry else _resolve_path_for_task)(filepath, task_id))
     except Exception:
         return None
@@ -852,7 +872,7 @@ def _edit_warnings(paths: list[str], path_to_resolved: dict, task_id: str) -> li
     for p in paths:
         r = path_to_resolved.get(p)
         w = (file_state.check_stale(task_id, r) if r else None) or _check_file_staleness(p, task_id)
-        if not w and r:
+        if not w and r and not _is_remote_backend_task(task_id):
             w = _path_resolution_warning(p, Path(r), task_id)
         if w:
             warnings.append(w)
@@ -954,7 +974,7 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
                 return json.dumps(_stale_write_refusal(path, blocker, _resolved), ensure_ascii=False)
             warnings = _edit_warnings([path], path_to_resolved, task_id)
             rewrite_hint = _whole_file_rewrite_hint(task_id, _resolved, content)
-            result = _get_file_ops(task_id).write_file(_resolved or path, content)
+            result = _get_file_ops(task_id).write_file(_file_tool_paths_for_task(path, task_id)[1], content)
             result_dict = result.to_dict()
             if warnings:
                 result_dict["_warning"] = warnings[0]
@@ -1038,6 +1058,7 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
         # overlapping multi-file patches can't deadlock (every caller locks in
         # the same order). An unresolvable path is simply not locked.
         _path_to_resolved: dict[str, str] = {_p: _resolve_or_none(_p, task_id) for _p in _paths_to_check}
+        _path_to_shell = {path: _file_tool_paths_for_task(path, task_id)[1] for path in _paths_to_check}
         _path_to_entry: dict[str, str] = {_p: _resolve_or_none(_p, task_id, entry=True) for _p in _entry_paths}
         with ExitStack() as _locks:
             for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
@@ -1055,7 +1076,10 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
                     return tool_error("path required")
                 if old_string is None or new_string is None:
                     return tool_error("old_string and new_string required")
-                _replace_target = _path_to_resolved.get(path) or path
+                # Local backend passes the host-resolved path to preserve
+                # worktree-cwd safety. Remote backends pass the original backend
+                # path so host Path.resolve() cannot pollute SSH/container I/O.
+                _replace_target = _path_to_shell.get(path) or path
                 result = file_ops.patch_replace(_replace_target, old_string, new_string, replace_all)
             elif mode == "patch":
                 if not patch:

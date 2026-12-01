@@ -4973,6 +4973,7 @@ Write only the summary body. Do not include any preamble or prefix."""
     def compress(
         self, messages: list[dict[str, Any]], current_tokens: Optional[int] = None, focus_topic: Optional[str] = None,
         force: bool = False, memory_context: str = "", bypass_cooldown: bool = False,
+        local_fallback_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Summarize the middle turns: prune tool-result bodies (tool-call args untouched), protect head and a
         token-budget tail from the pruned copy, summarize, then clean orphaned tool pairs. ``force`` clears the failure cooldown and bypasses
@@ -5053,23 +5054,21 @@ Write only the summary body. Do not include any preamble or prefix."""
             self._log_compression_start(
                 display_tokens, compress_start, compress_end, len(turns_to_summarize), n_messages - scan.tail_start,
             )
-
         # Phase 3: Generate structured summary (or skip the LLM when the middle is too small to matter)
-        # Choke point for staleness that arose during phases 1-2: everything below writes shared state
-        # (feasibility counters, fallback diagnostics, finalize's cursor/rearm resets), and the inner
-        # _summarize_window/_generate_summary gates cover staleness arising during the LLM call itself.
+        # Reject stale attempts before mutating compression state. Local rescue still skips the model.
         from agent.conversation_compression import _raise_if_stale_attempt
 
         _raise_if_stale_attempt(self)
-        feasibility_skip = not (force or prepared) and (
+        feasibility_skip = not (local_fallback_only or force or prepared) and (
             self._fallback_streak_skip(telemetry)
             or self._feasibility_skip(telemetry, turns_to_summarize, compress_start, compress_end)
         )
+        if local_fallback_only:
+            self._last_summary_error = "local fallback compression requested"
         summary = None  # pre-LLM summary skip (feasibility or benched model): no LLM call; Phase 4 inserts the deterministic fallback
-        if prepared:
-            # The pass ran this window through _generate_summary; adopt its result as an inline call would.
+        if prepared and not local_fallback_only:
             summary = self._adopt_prepared_summary(prepared)
-        elif not feasibility_skip:
+        elif not feasibility_skip and not local_fallback_only:
             summary = self._summarize_window(
                 messages, turns_to_summarize, scan, focus_topic, memory_context, bypass_cooldown,
             )

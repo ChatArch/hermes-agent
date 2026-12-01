@@ -79,7 +79,8 @@ def _terminal_env_type_for_task(task_id: str = "default") -> str:
     """Best-effort terminal backend type for path-resolution decisions."""
     try:
         from tools.terminal_tool import (
-            _active_environments, _env_lock, _get_env_config, _resolve_container_task_id)
+            _active_environments, _env_lock, _get_env_config, _resolve_container_task_id,
+            apply_task_env_overrides, resolve_task_overrides)
 
         from tools.environments.sandbox_scope import hosted_scope
         try:
@@ -96,7 +97,8 @@ def _terminal_env_type_for_task(task_id: str = "default") -> str:
             stamped = getattr(env, "_hermes_backend_name", None)
             if hint or (isinstance(stamped, str) and stamped):
                 return hint or stamped
-        return str(_get_env_config().get("env_type") or os.getenv("TERMINAL_ENV") or "local").lower()
+        config = apply_task_env_overrides(_get_env_config(), resolve_task_overrides(task_id))
+        return str(config.get("env_type") or "local").lower()
     except Exception:
         return str(os.getenv("TERMINAL_ENV") or "local").lower()
 
@@ -161,6 +163,7 @@ def _registered_task_cwd_override(task_id: str = "default") -> str | None:
 
         overrides = resolve_task_overrides(task_id)
     except Exception:
+        logger.debug("Remote backend cwd lookup failed", exc_info=True)
         return None
 
     return _sentinel_free_abs_cwd(overrides.get("cwd"), task_id)
@@ -373,6 +376,88 @@ def _resolve_entry_for_task(filepath: str, task_id: str = "default") -> Path | P
         return _resolve_path_for_task(filepath, task_id)
     return _resolve_path_for_task(parent or ".", task_id) / name
 
+def _is_remote_backend_task(task_id: str = "default") -> bool:
+    """Return True when the active task/session file operations run remotely.
+
+    Local path resolution is correct for the local backend, where file-tool
+    bookkeeping and shell execution share the same filesystem.  For SSH,
+    Docker, Modal, Daytona, etc. the Python host and backend filesystem differ:
+    a backend path such as ``/home/user/project`` must not be resolved through
+    host ``Path.resolve()`` and then handed to the backend shell.
+    """
+    try:
+        from tools.terminal_tool import (  # health: allow PLC0415 -- breaks terminal_tool cycle
+            _get_env_config,
+            apply_task_env_overrides,
+            resolve_task_overrides,
+        )
+
+        config = apply_task_env_overrides(
+            _get_env_config(), resolve_task_overrides(task_id)
+        )
+        return config.get("env_type") != "local"
+    except Exception:
+        logger.debug("Remote backend lookup failed", exc_info=True)
+        return False
+
+
+def _remote_backend_cwd_for_task(task_id: str = "default") -> str | None:
+    """Return the backend cwd for SSH/container display keys, without host cwd fallbacks."""
+    try:
+        from tools.terminal_tool import (  # health: allow PLC0415 -- breaks terminal_tool cycle
+            _get_env_config,
+            apply_task_env_overrides,
+            resolve_task_overrides,
+        )
+
+        config = apply_task_env_overrides(
+            _get_env_config(), resolve_task_overrides(task_id)
+        )
+        cwd = str(config.get("cwd") or "").strip()
+        return cwd or None
+    except Exception:
+        logger.debug("Remote backend cwd lookup failed", exc_info=True)
+        return None
+
+
+def _remote_display_path_for_task(filepath: str, task_id: str = "default") -> str:
+    """Return a stable backend-path key for remote file-tool bookkeeping.
+
+    This is deliberately lexical/posix-style, not ``Path.resolve()``.  The host
+    process cannot resolve symlinks or home directories inside an SSH/container
+    backend.  Shell execution still receives the caller's original path so the
+    backend can expand ``~`` and resolve relative paths against its live cwd.
+    """
+    raw = str(filepath or "")
+    if raw.startswith("~"):
+        return raw
+    if posixpath.isabs(raw):
+        return posixpath.normpath(raw)
+    root = _remote_backend_cwd_for_task(task_id)
+    if root and not str(root).startswith("~"):
+        return posixpath.normpath(posixpath.join(str(root), raw))
+    return posixpath.normpath(raw)
+
+
+def _file_tool_paths_for_task(filepath: str, task_id: str = "default") -> tuple[str, str, str]:
+    """Return ``(lock_key, shell_path, display_path)`` for a file-tool path.
+
+    - local backend: relative paths resolve against the authoritative task cwd;
+      absolute inputs remain lexical absolute paths instead of resolving host
+      symlinks such as macOS ``/tmp -> /private/tmp``.
+    - remote backend: shell_path is the original backend path, while lock and
+      display use a lexical backend-path key.  This preserves the system-level
+      backend contract after SSH Mode moves backend selection to the session.
+    """
+    if _is_remote_backend_task(task_id):
+        display_path = _remote_display_path_for_task(filepath, task_id)
+        return display_path, filepath, display_path
+    expanded = Path(filepath).expanduser()
+    if expanded.is_absolute():
+        absolute = os.path.abspath(str(expanded))
+        return absolute, absolute, absolute
+    resolved = str(_resolve_path_for_task(filepath, task_id))
+    return resolved, resolved, resolved
 
 
 def _path_resolution_warning(filepath: str, resolved: Path | PurePosixPath, task_id: str = "default") -> str | None:
@@ -404,4 +489,5 @@ def _path_resolution_warning(filepath: str, resolved: Path | PurePosixPath, task
             f"intended (e.g. a git-worktree session writing into the main "
             f"checkout), pass an absolute path under the workspace instead.")
     except Exception:
+        logger.debug("Remote backend cwd lookup failed", exc_info=True)
         return None

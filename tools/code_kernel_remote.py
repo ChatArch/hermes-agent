@@ -21,6 +21,7 @@ import atexit
 import contextlib
 import json
 import logging
+from tools.code_execution_env import _execute_remote_internal
 import secrets
 import shlex
 import threading
@@ -102,7 +103,7 @@ if __name__ == "__main__":
 
 def _sh(env, cmd: str, timeout: int = 15) -> str:
     """Run *cmd* on the remote from ``/`` and return its output text."""
-    result = env.execute(cmd, cwd="/", timeout=timeout)
+    result = _execute_remote_internal(env, cmd, cwd="/", timeout=timeout)
     return (result.get("output", "") if isinstance(result, dict) else "") or ""
 
 
