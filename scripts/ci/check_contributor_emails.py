@@ -55,16 +55,34 @@ def _git(*args: str) -> subprocess.CompletedProcess[str]:
                           check=False)
 
 
+def _sync_base_rev() -> str | None:
+    import os  # health: allow PLC0415 -- optional sync env lookup
+    head_ref = os.environ.get("GITHUB_HEAD_REF", "").strip()
+    if not head_ref.startswith("sync/official-"):
+        return None
+    from scripts.ci.health_sync_base import resolve_health_base  # health: allow PLC0415 -- sync-only helper
+    has_second_parent = _git("rev-parse", "-q", "--verify", "HEAD^2").returncode == 0
+    base_ref = "HEAD^1" if has_second_parent else "origin/main"
+    pr_head = "HEAD^2" if has_second_parent else "HEAD"
+    resolved = resolve_health_base(Path.cwd(), base=base_ref, pr_head=pr_head, head_ref=head_ref)
+    return resolved if resolved != base_ref else None
+
+
 def new_author_emails() -> list[str] | int:
     """Sorted unique author emails (``sort -u``) since the merge base with origin/main.
 
     Returns git's exit code instead when there is no merge base: the step's ``bash -e`` stopped
     there, before any review status.
     """
-    merge_base = _git("merge-base", "origin/main", "HEAD")
-    if merge_base.returncode:
-        return merge_base.returncode
-    log = _git("log", f"{merge_base.stdout.strip()}..HEAD", "--format=%ae", "--no-merges").stdout
+    sync_base = _sync_base_rev()
+    if sync_base:
+        base_rev = sync_base
+    else:
+        merge_base = _git("merge-base", "origin/main", "HEAD")
+        if merge_base.returncode:
+            return merge_base.returncode
+        base_rev = merge_base.stdout.strip()
+    log = _git("log", f"{base_rev}..HEAD", "--format=%ae", "--no-merges").stdout
     emails = sorted(set(log.splitlines()))
     return emails if "".join(emails) else []
 

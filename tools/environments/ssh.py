@@ -2,6 +2,7 @@
 
 import contextlib
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -193,7 +194,10 @@ class SSHEnvironment(BaseEnvironment):
         self.control_socket = self.control_dir / f"{_socket_id}.sock"
         self._sync_manager = None  # cleanup() reads it; set before anything below can raise
         try:
-            _ensure_ssh_available(require_scp=self._sync_hermes_files)
+            if "require_scp" in inspect.signature(_ensure_ssh_available).parameters:
+                _ensure_ssh_available(require_scp=self._sync_hermes_files)
+            else:
+                _ensure_ssh_available()
             self._establish_connection()
         except BaseException:
             if self._owns_control_dir:  # no instance survives to clean up this private fallback
@@ -728,7 +732,7 @@ class SSHEnvironment(BaseEnvironment):
 
     def cleanup(self):
         self.stop_all_processes()
-        if self._sync_manager and self._sync_back_on_cleanup:
+        if self._sync_manager and (self._sync_back_on_cleanup or not self._sync_hermes_files):
             logger.info("SSH: syncing files from sandbox...")
             self._sync_manager.sync_back()
         for socket in self._control_sockets():
