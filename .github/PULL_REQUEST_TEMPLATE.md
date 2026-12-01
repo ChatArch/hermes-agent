@@ -61,6 +61,15 @@ Fixes #
 - [ ] I've considered cross-platform impact (Windows, macOS) per the [compatibility guide](https://github.com/NousResearch/hermes-agent/blob/main/CONTRIBUTING.md#cross-platform-compatibility) — or N/A
 - [ ] I've updated tool descriptions/schemas if I changed tool behavior — or N/A
 
+## ChatArch Feature Compatibility
+
+<!-- Required for upstream syncs, relevant runtime changes and releases. Delete only for unrelated documentation changes. -->
+
+- [ ] Read `chatarch_custom/FEATURES.md` and `chatarch_custom/feature_contracts.json`.
+- [ ] Record every applicable feature ID: upstream equivalent or semantic port, exact-head test results, platform/runtime gaps and final verdict.
+- [ ] Update source/test ownership mappings when code moves, including extraction into external plugins.
+- [ ] Keep product compatibility separate from historical CI workarounds and deployment/release policy; unknown or skipped is not a pass.
+
 ## For New Skills
 
 <!-- Only fill this out if you're adding a skill. Delete this section otherwise. -->

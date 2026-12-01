@@ -42,6 +42,10 @@ Good verification targets, cheapest first:
 
 Never answer "Hermes can't do that" from memory. Hermes ships far more than this skill body describes, and the index exists so a negative answer is always checkable.
 
+## ChatArch Maintained-Fork Updates
+
+When working in the ChatArch fork, use `read_file` on the repository's `chatarch_custom/FEATURES.md` and `chatarch_custom/feature_contracts.json` before an upstream sync, relevant review, release or rollout. Adopt upstream architecture and port only the required behavior. Record every feature ID's actual entrypoint/test result and any live-acceptance gap; update mappings when code moves into a different module or external plugin. A clean merge, a present symbol or an old green run does not prove compatibility. Keep authorization and exact-head CI/release/runtime gates separate.
+
 ## Quick Start
 
 ```bash
