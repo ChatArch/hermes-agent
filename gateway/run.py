@@ -48,6 +48,7 @@ from hermes_cli.config import _is_ssh_remote_tilde_cwd, config_exists
 from gateway.run_common import _csv_or_list_to_set
 from hermes_cli.fallback_config import pre_agent_fallback_notice
 from gateway.turn_executor import _UnboundedThreadExecutor
+from chatarch_custom.gateway.local_features import local_gateway_handler_name as _chatarch_local_handler_name
 
 # Per-session AIAgent cache bounds (agents are heavy); see _enforce_agent_cache_cap/_session_housekeeping_watcher.
 _AGENT_CACHE_MAX_SIZE = 128
@@ -114,7 +115,6 @@ _HYGIENE_COOLDOWN_MAX_SECONDS = 3600.0
 # Flat retry-after when hygiene is ABANDONED by turn-hold expiry (not a failure: outside the streak ladder).
 _HYGIENE_TURNHOLD_RETRY_SECONDS = 60.0
 
-
 def _hygiene_cooldown_for_failure(gateway, session_key: str, base_cooldown_seconds: float) -> float:
     """Bump the hygiene failure streak and return the escalated cooldown (x1/x3/x9 over base, clamped).
 
@@ -152,7 +152,6 @@ def _hygiene_cooldown_for_failure(gateway, session_key: str, base_cooldown_secon
         min(streak, len(_HYGIENE_COOLDOWN_LADDER_MULTIPLIERS)) - 1]
     return min(base_cooldown_seconds * multiplier, _HYGIENE_COOLDOWN_MAX_SECONDS)
 
-
 def _reset_hygiene_failure_streak(gateway, session_key: str) -> None:
     """Clear the hygiene failure streak after a compression that reduced context.
 
@@ -169,7 +168,6 @@ def _reset_hygiene_failure_streak(gateway, session_key: str) -> None:
             store.coordination.reset_hygiene_failure_streak(session_key=session_key)
         except Exception as exc:
             logger.debug("hygiene failure streak persistent reset failed: %s", exc)
-
 
 def hygiene_compaction_recovered(
     *, aborted: bool, rotated: bool, in_place: bool, msg_count: int, new_count: int,
@@ -190,7 +188,6 @@ def hygiene_compaction_recovered(
         return False
     return compression_made_progress(msg_count, new_count, approx_tokens, new_tokens)
 
-
 def _hygiene_compression_timeout_message(
     *, total_exhausted: bool, elapsed: float, idle_timeout: float, progress_observed: bool) -> str:
     """Describe the host timeout that actually ended hygiene compression. Chat users cannot edit
@@ -200,7 +197,6 @@ def _hygiene_compression_timeout_message(
     if total_exhausted:
         return lead
     return lead + t("gateway.compress.hygiene_timeout_doctor_hint")
-
 
 def _cached_agent_for_hygiene(gateway, session_key: str):
     """The cached live AIAgent for ``session_key`` (or the pending sentinel / None), read under the cache lock."""
@@ -769,7 +765,7 @@ def _approval_send_outcome(future, timeout: float) -> str:
         return "sent"
     # P5(b): a connector DECLINE is not a lane failure. The connector authorized the destination and refused it;
     # re-sending the same content as plain text into that same chat is the exfiltration the egress guard exists
-    # to stop. `failed` is the cue to fall back, so a decline needs its own verdict — callers must surface it 
+    # to stop. `failed` is the cue to fall back, so a decline needs its own verdict — callers must surface it
     # and send nothing further.
     #
     # CLASSIFY THE STRUCTURED RESPONSE, NOT THE ERROR STRING. The adapter
@@ -3155,10 +3151,11 @@ def _instantiate_builtin_adapter(platform: Platform, config: Any) -> Optional[Ba
     return adapter_cls(config)
 
 
+from chatarch_custom.gateway.commands import ChatArchGatewayMixin
 from gateway.run_runtime_init import GatewayRuntimeInitMixin
 
 
-class GatewayRunner(
+class GatewayRunner(ChatArchGatewayMixin,
     GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, GatewaySlashCommandsMixin,
     GatewayVoiceMixin, GatewayAdapterLifecycleMixin, GatewayTopicThreadsMixin, GatewayTurnMixin,
     GatewayShutdownMixin, GatewayBusySessionMixin, GatewayConfigLoadersMixin, GatewayStartupMixin,
@@ -3688,6 +3685,9 @@ class GatewayRunner(
         if thread_id is None:
             return None
         metadata: dict[str, Any] = {"thread_id": thread_id}
+        platform_value = getattr(platform, "value", platform)
+        if platform_value == "feishu" and reply_to_message_id is not None:
+            metadata["reply_to_message_id"] = str(reply_to_message_id)
         if self._is_telegram_dm_topic_target(
             platform, chat_id, thread_id, chat_type=chat_type, adapter=adapter):
             metadata["telegram_dm_topic_reply_fallback"] = True

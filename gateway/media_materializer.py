@@ -16,6 +16,13 @@ from urllib.parse import unquote, urlsplit
 logger = logging.getLogger(__name__)
 
 _ENV_UNSET = object()
+MEDIA_RESOURCE_URI_RE = re.compile(
+    r'''[`"']?MEDIA:\s*[`"']?'''
+    r'''(?P<uri>(?:file|ssh)://[^\s\n`"',;\)\]}]+)'''
+    r'''(?=[\s`"',;:\)\]}]|$)[`"']?''',
+    re.IGNORECASE,
+)
+
 _MAX_REMOTE_MEDIA_REFS = 10
 
 
@@ -212,7 +219,6 @@ def _media_spans(response: str):
     from gateway.platforms.base import (
         BasePlatformAdapter,
         MEDIA_EXTENSIONLESS_TAG_RE,
-        MEDIA_RESOURCE_URI_RE,
         MEDIA_TAG_CLEANUP_RE,
     )
 
@@ -409,23 +415,39 @@ def materialize_response_media(
             if replacement is not None:
                 replacements.append((start, end, replacement))
         except Exception as exc:
-            logger.debug("Remote MEDIA materialization failed for %s", source_for_error, exc_info=True)
-            failures.append(MediaMaterializationFailure(source=source_for_error, reason=str(exc)))
+            try:
+                parsed = _parse_resource(raw_value, ssh_alias=ssh_alias)
+                resolved_refs[parsed] = exc
+            except Exception:
+                logger.debug("Remote MEDIA failed reference could not be cached", exc_info=True)
+            failures.append(MediaMaterializationFailure(source_path=source_for_error, error=str(exc)))
             replacements.append((start, end, ""))
+            logger.warning("Remote MEDIA materialization failed: %s: %s", type(exc).__name__, exc, exc_info=True)
 
     if not replacements:
-        return MediaMaterializationResult(response=response, materialized_paths=materialized, failures=failures)
-    out_parts: list[str] = []
-    cursor = 0
-    for start, end, repl in replacements:
-        out_parts.append(response[cursor:start])
-        out_parts.append(repl)
-        cursor = end
-    out_parts.append(response[cursor:])
-    rewritten = "".join(out_parts)
-    if failures:
-        lines = [rewritten.rstrip()] if rewritten.strip() else []
-        for failure in failures:
-            lines.append(f"⚠️ Failed to attach media `{failure.source}`: {failure.reason}")
-        rewritten = "\n\n".join(lines)
-    return MediaMaterializationResult(response=rewritten, materialized_paths=materialized, failures=failures)
+        return MediaMaterializationResult(response=response)
+    rewritten = response
+    for start, end, repl in sorted(replacements, reverse=True):
+        rewritten = rewritten[:start] + repl + rewritten[end:]
+    rewritten = re.sub(r"\n{3,}", "\n\n", rewritten).strip()
+    return MediaMaterializationResult(
+        response=rewritten, materialized_paths=tuple(materialized), failures=tuple(failures),
+    )
+
+
+async def deliver_inline_response_media(adapter: Any, event: Any, extracted: Any, metadata: Any, reply_to: Any) -> Any:
+    """Send a single Feishu image inline with its caption so text+image stay in one topic reply."""
+    platform_val = str(getattr(getattr(adapter, "platform", None), "value", getattr(adapter, "platform", "")) or "").strip().lower()
+    if (platform_val != "feishu" or len(extracted.media_files) != 1
+            or extracted.images or extracted.local_files or extracted.force_document_attachments):
+        return None
+    path, is_voice = extracted.media_files[0]
+    if is_voice or Path(path).suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
+        return None
+    try:
+        return await adapter.send_image_file(
+            chat_id=event.source.chat_id, image_path=path, caption=extracted.text_content or None,
+            reply_to=reply_to, metadata=metadata)
+    except Exception:
+        logger.warning("[%s] Inline image delivery failed", getattr(adapter, "name", "feishu"), exc_info=True)
+        return None

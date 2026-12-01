@@ -17,12 +17,12 @@ async def test_typed_local_switch_does_not_claim_success_after_projection_failur
     from tools import terminal_tool
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    source = SessionSource(platform=Platform.FEISHU, chat_id="test-chat", chat_type="group",
+    source = SessionSource(platform=(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")), chat_id="test-chat", chat_type="group",
                            user_id="test-user", thread_id="test-thread")
     key = build_session_key(source)
     set_ssh_binding(key, alias="prior")
     runner = object.__new__(GatewayRunner)
-    runner.config = GatewayConfig(platforms={Platform.FEISHU: PlatformConfig(enabled=True, token="test")})
+    runner.config = GatewayConfig(platforms={(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): PlatformConfig(enabled=True, token="test")})
     runner.adapters = {}
     runner._running_agents = {}
     runner._pending_messages = {}

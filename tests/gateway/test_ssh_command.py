@@ -12,7 +12,7 @@ from gateway.session import SessionSource, build_session_key
 
 def _source(*, thread_id=None):
     return SessionSource(
-        platform=Platform.FEISHU,
+        platform=(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")),
         chat_id="oc_chat",
         chat_name="Feishu Chat",
         chat_type="group",
@@ -36,7 +36,7 @@ def _runner():
 
     runner = object.__new__(GatewayRunner)
     runner.config = GatewayConfig(
-        platforms={Platform.FEISHU: PlatformConfig(enabled=True, token="***")}
+        platforms={(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): PlatformConfig(enabled=True, token="***")}
     )
     runner.adapters = {}
     runner._running_agents = {}
@@ -261,7 +261,7 @@ async def test_ssh_use_in_parent_chat_defaults_to_new_thread(monkeypatch, tmp_pa
         raising=False,
     )
     runner = _runner()
-    runner.adapters[Platform.FEISHU] = SimpleNamespace(  # type: ignore[assignment]
+    runner.adapters[(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu"))] = SimpleNamespace(  # type: ignore[assignment]
         create_thread=AsyncMock(return_value=SimpleNamespace(success=True, thread_id="omt_default", message_id="om_default"))
     )
     event = _event("/ssh use demo.remote", thread_id=None)
@@ -274,7 +274,7 @@ async def test_ssh_use_in_parent_chat_defaults_to_new_thread(monkeypatch, tmp_pa
     assert "Backend switched" in result
     assert binding is not None
     assert binding.alias == "demo.remote"
-    runner.adapters[Platform.FEISHU].create_thread.assert_awaited_once()
+    runner.adapters[(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu"))].create_thread.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -550,7 +550,7 @@ async def test_ssh_use_explicit_thread_alias_creates_thread_and_binds(monkeypatc
         raising=False,
     )
     runner = _runner()
-    runner.adapters[Platform.FEISHU] = SimpleNamespace(  # type: ignore[assignment]
+    runner.adapters[(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu"))] = SimpleNamespace(  # type: ignore[assignment]
         create_thread=AsyncMock(return_value=SimpleNamespace(success=True, thread_id="omt_new", message_id="om_new"))
     )
     event = _event("/ssh use rex.oray -t", thread_id=None)

@@ -51,7 +51,6 @@ logger = logging.getLogger("gateway.run")
 _RELAY_MEDIA_PREFIX = "relay_media_"
 _UNKNOWN_ATTACHMENT_NAME = "(original filename unknown)"
 
-
 def discord_triggering_note(message_id: Any) -> str:
     """Model-facing routing note for a Discord turn (rides the API-bound user message only)."""
     return (
@@ -1096,6 +1095,9 @@ class GatewayInboundMixin(
     ) -> tuple[bool, Optional[str]]:
         """Dispatch built-in idle-path commands → ``(handled, result)``; prompt-rewriting commands
         mutate ``event.text`` and return ``(False, None)`` to fall through to the agent."""
+        if canonical == "interrupt":
+            if not (prompt := event.get_command_args().strip()): return True, "Usage: /interrupt <prompt>"
+            event.text = prompt; return False, None
         plain_handler = (
             self._gateway_plain_command_handlers().get(canonical)
             or self._gateway_idle_command_handlers().get(canonical)
@@ -1432,6 +1434,9 @@ class GatewayInboundMixin(
         # Claim this session before any await: many awaits sit between here and _run_agent
         # registering the real AIAgent; without this sentinel a second message during any of them
         # passes the "already running" guard and spins up a duplicate agent for the same session.
+        return await self._dispatch_event_to_agent(event, source, _quick_key)
+    async def _dispatch_event_to_agent(self, event, source, _quick_key):
+        from gateway.run import _AGENT_PENDING_SENTINEL; is_internal = bool(getattr(event, "internal", False))
         _active_session_lease, _limit_message = self._claim_active_session_slot(_quick_key, source)
         if _limit_message is not None:
             logger.info("Rejecting new active session %s: max_concurrent_sessions reached", _quick_key)
@@ -1474,7 +1479,7 @@ class GatewayInboundMixin(
                     agent_result=_agent_result, source=source, is_internal=is_internal, event=event,
                 )
             except Exception as _goal_exc:
-                logger.debug("post-turn hook failed: %s", _goal_exc)
+                logger.debug("post-turn hook failed: %s", _goal_exc, exc_info=True)
             return _agent_result
         finally:
             # One-shot restore (/moa, /model --once) must run on EVERY exit path (success,

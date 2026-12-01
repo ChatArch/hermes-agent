@@ -1094,7 +1094,13 @@ class GatewayBusySessionMixin:
 
     def _gateway_plain_command_handlers(self):
         """Return ordinary slash handlers shared by idle and busy dispatch."""
-        return self._command_handler_table(self._PLAIN_COMMANDS)
+        from chatarch_custom.gateway.local_features import LOCAL_GATEWAY_HANDLER_BY_COMMAND
+        handlers = self._command_handler_table(self._PLAIN_COMMANDS)
+        handlers.update({
+            name: self._handle_local_command_during_drain if self._draining else getattr(self, handler)
+            for name, handler in LOCAL_GATEWAY_HANDLER_BY_COMMAND.items()
+        })
+        return handlers
 
     async def _send_command_ack(self, source, text: str, label: str) -> None:
         """Best-effort acknowledgment for a slash command that falls through to agent processing."""
@@ -1114,11 +1120,17 @@ class GatewayBusySessionMixin:
 
     def _gateway_idle_command_handlers(self):
         """Slash handlers dispatched only on the idle path (busy dispatch has its own allowlist)."""
-        return self._command_handler_table(self._IDLE_COMMANDS)
+        handlers = self._command_handler_table(self._IDLE_COMMANDS)
+        handlers["compress-local"] = self._handle_compress_local_command
+        handlers["cron"] = self._handle_cron_command
+        return handlers
+
+    async def _handle_compress_local_command(self, event):
+        return await self._handle_compress_command(event, local_fallback_only=True)
 
     # busy_handler key (hermes_cli/commands.py CommandDef) → mid-run variant ``_busy_<key>_command``.
     _BUSY_SPECIAL_HANDLERS: dict[str, str] = {
-        k: f"_busy_{k}_command" for k in ("start", "stop", "new", "queue", "steer", "goal", "loop", "moa")
+        k: f"_busy_{k}_command" for k in ("start", "stop", "new", "interrupt", "queue", "steer", "egress", "goal", "loop", "moa")
     }
 
     async def _dispatch_busy_slash_command(self, event: MessageEvent, cmd_def, quick_key: str, source):

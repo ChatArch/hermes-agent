@@ -33,7 +33,6 @@ from agent.proxy_bypass import first_proxy_env_value, should_bypass_proxy as _sh
 
 logger = logging.getLogger(__name__)
 
-
 def _consume_detached_handler_exception(task: asyncio.Task) -> None:
     """Done-callback for a detached fatal-error handler task (carrier cancelled in
     ``_notify_fatal_error``): retrieve its exception so asyncio never logs "never retrieved"."""
@@ -42,7 +41,6 @@ def _consume_detached_handler_exception(task: asyncio.Task) -> None:
     exc = task.exception()
     if exc is not None:
         logger.error("Detached fatal-error handler task failed: %s", exc, exc_info=exc)
-
 
 # Audio exts for native audio delivery; Telegram's narrower sets stay separate (.m2a is audio to
 # Hermes but not to sendAudio).
@@ -56,7 +54,6 @@ _IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif"})
 # Telegram sendAudio accepts only MP3 / M4A; others go via sendVoice (Opus/OGG) or as a document.
 _TELEGRAM_AUDIO_ATTACHMENT_EXTS = frozenset({'.mp3', '.m4a'})
 _TELEGRAM_VOICE_EXTS = frozenset({'.ogg', '.opus'})
-
 
 def transcode_to_ogg_opus(path: str, *, bitrate: str = "32k", timeout: int = 60,
                           output_path: str | None = None) -> str | None:
@@ -100,12 +97,10 @@ _HISTORY_MEDIA_LOOKUP_TIMEOUT_SECONDS = 5.0
 _HISTORY_MEDIA_LOOKUP_MAX_WORKERS = 2
 _HISTORY_MEDIA_LOOKUP_ADMISSION = threading.BoundedSemaphore(_HISTORY_MEDIA_LOOKUP_MAX_WORKERS)
 
-
 def _platform_name(platform) -> str:
     """Normalize a Platform enum / raw string into a lowercase name."""
     value = getattr(platform, "value", platform)
     return str(value or "").lower()
-
 
 def _or_default(thunk, default, exc=(TypeError, ValueError)):
     """``thunk()``, or ``default`` when it raises one of ``exc`` (numeric config/env coercion)."""
@@ -114,10 +109,8 @@ def _or_default(thunk, default, exc=(TypeError, ValueError)):
     except exc:
         return default
 
-
 DEFAULT_BUSY_TEXT_DEBOUNCE_SECONDS = 0.35
 DEFAULT_BUSY_TEXT_HARD_CAP_SECONDS = 1.0
-
 
 def _thread_metadata_for_source(source, reply_to_message_id: str | None = None) -> dict | None:
     """Platform-aware thread metadata for adapter sends. Telegram DM topics route with
@@ -140,6 +133,10 @@ def _thread_metadata_for_source(source, reply_to_message_id: str | None = None) 
         anchor = reply_to_message_id or getattr(source, "message_id", None)
         if anchor is not None:
             metadata["telegram_reply_to_message_id"] = str(anchor)
+    elif platform == "feishu":
+        anchor = reply_to_message_id or getattr(source, "message_id", None)
+        if anchor is not None:
+            metadata["reply_to_message_id"] = str(anchor)
     # Routed profile (multiplex / profile_routes): outbound prune paths must not assume the
     # adapter's static profile stamp.
     profile = str(getattr(source, "profile", None) or "").strip()
@@ -147,18 +144,15 @@ def _thread_metadata_for_source(source, reply_to_message_id: str | None = None) 
         metadata["hermes_profile"] = profile
     return metadata
 
-
 def _thread_metadata_for_event(event) -> dict | None:
     """``_thread_metadata_for_source`` for an event, anchored on its reply id."""
     return _thread_metadata_for_source(event.source, _reply_anchor_for_event(event))
-
 
 def _mark_notify_metadata(metadata: dict | None) -> dict:
     """Clone metadata and mark a user-visible reply as notify-worthy."""
     notify_metadata = dict(metadata) if metadata else {}
     notify_metadata["notify"] = True
     return notify_metadata
-
 
 def _reply_anchor_for_event(event) -> str | None:
     """Return reply_to id for platforms that need reply semantics."""
@@ -1339,7 +1333,7 @@ def _extensionless_media_matches(masked: str):
 def _real_media_tag_spans(masked: str) -> list:
     """(start, end) spans of deliverable MEDIA tags on a masked copy: known-extension tags
     unconditionally, extension-less / unknown ones only if validate_media_delivery_path accepts."""
-    spans: list = [m.span() for m in MEDIA_TAG_CLEANUP_RE.finditer(masked)]
+    spans: list = [m.span() for m in MEDIA_TAG_CLEANUP_RE.finditer(masked)] + [m.span() for m in MEDIA_RESOURCE_URI_RE.finditer(masked)]
     spans.extend((match.start(), end) for match, _, end in _extensionless_media_matches(masked))
     return spans
 
@@ -1718,6 +1712,7 @@ _RETRYABLE_ERROR_PATTERNS = (
     "network", "broken pipe", "remotedisconnected", "eoferror")
 
 from gateway.cards.reply import CardReply, deliver_card_reply  # CHATARCH_LOCAL_SEAM
+from gateway.media_materializer import MEDIA_RESOURCE_URI_RE, deliver_inline_response_media  # CHATARCH_LOCAL_SEAM
 MessageHandler = Callable[[MessageEvent], Awaitable[Optional[Union[str, "EphemeralReply", CardReply]]]]
 
 
@@ -3193,7 +3188,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             _add(safe_path)
         # Locate tag spans on a masked copy, delete them from the unmasked text (protected spans
         # survive).
-        if media or dropped_nul:
+        if media or dropped_nul or MEDIA_RESOURCE_URI_RE.search(cleaned):
             spans = _deliverable_tag_spans(cleaned)
             if spans:
                 cleaned = re.sub(r'\n{3,}', '\n\n', _delete_spans(cleaned, spans)).strip()
@@ -4366,8 +4361,12 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 extracted = await self._extract_response_content(
                     response, event, session_key, is_ephemeral_response=is_ephemeral_response)
                 text_content, media_files = extracted.text_content, extracted.media_files
-                # Final content gets notify=True; typing metadata stays unmarked (thread-strict).
                 _final_thread_metadata = _mark_notify_metadata(_thread_metadata)
+                inline_res = await deliver_inline_response_media(self, event, extracted, _final_thread_metadata, _reply_anchor_for_event(event))
+                if inline_res is not None:
+                    _record_delivery(inline_res)
+                    if inline_res.success:
+                        text_content, media_files, extracted.media_files = "", [], []
                 _tts_paths, _tts_requested_path = [], None
                 if self._wants_auto_tts(
                         event, session_key, interrupt_event, text_content, media_files):

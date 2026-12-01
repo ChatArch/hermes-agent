@@ -102,7 +102,7 @@ def test_feishu_thread_session_key_controls_terminal_env_boundary():
 
     def source(thread_id: str, user_id: str = "ou_user") -> SessionSource:
         return SessionSource(
-            platform=Platform._add_pseudo_member("feishu"),
+            platform=(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")),
             chat_type="group",
             chat_id="oc_chat",
             user_id=user_id,

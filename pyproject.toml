@@ -709,6 +709,8 @@ include = [
   "hermes_cli.*",
   "gateway",
   "gateway.*",
+  "chatarch_custom",
+  "chatarch_custom.*",
   "tui_gateway",
   "tui_gateway.*",
   "cron",

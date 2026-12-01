@@ -40,6 +40,7 @@ from gateway.session_transcript import TranscriptReadError
 from gateway.run_turn_bubble_cleanup import register_bubble_cleanup, settle_turn_senders
 from gateway.turn_context import TurnContext
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
+from gateway.run_turn_worker import GatewayTurnWorkerMixin
 from hermes_constants import get_hermes_home_override
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -169,7 +170,7 @@ from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
 from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
 
 
-class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin):
+class GatewayTurnMixin(GatewayTurnWorkerMixin, GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin):
     """Agent-turn execution for GatewayRunner (see module docstring)."""
 
 
@@ -289,6 +290,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             return await self._deliver_turn_response_then_limit_offer(
                 event, source, session_entry, session_key, run_generation,
                 agent_result, agent_messages, response, _footer_line, _intentional_silence,
+                fallback_session_id=_run_start_session_id,
             )
 
         except Exception as e:
@@ -1275,72 +1277,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 return False
         return False
 
-    def _run_agent_start_turn_worker(self, turn_ctx: TurnContext, run_sync: Callable[[], Any]) -> GatewayRunner._RunAgentWorker:
-        """Schedule ``run_sync`` on the executor plus the inactivity watchdog thread.
-
-        *Inactivity* timeout (agent.gateway_timeout / HERMES_AGENT_TIMEOUT, env wins; 0 = unlimited),
-        not wall-clock. The daemon watchdog is independent of asyncio: cgroup memory reclaim can
-        starve the loop that runs the normal timeout poll."""
-        from gateway.run import _float_env, _watch_gateway_turn_inactivity
-        from tools.process_registry import process_registry
-        agent_holder, session_key, run_generation = turn_ctx.agent_holder, turn_ctx.session_key, turn_ctx.run_generation
-        _agent_timeout, _agent_warning = (
-            v if v > 0 else None
-            for v in (_float_env("HERMES_AGENT_TIMEOUT", 1800), _float_env("HERMES_AGENT_TIMEOUT_WARNING", 900))
-        )
-
-        # background=true processes survive a turn: reap only children created by THIS turn on timeout.
-        _turn_task_id = turn_ctx.session_id or ""
-        # The daemon watchdog is independent of asyncio: cgroup memory reclaim may starve the event loop
-        # that runs the normal timeout poll, but it need not also postpone cleanup until the loop recovers
-        # (#76115).
-        _turn_process_baseline = process_registry.snapshot_running_ids(_turn_task_id)
-        turn_ctx.process_task_id = _turn_task_id
-        turn_ctx.process_baseline = _turn_process_baseline
-        # task_id is session-scoped: gate the reap on this claim still being current so a replacement
-        # turn's fresh process isn't killed by this turn's stale baseline.
-        worker = self._RunAgentWorker(
-            agent_timeout=_agent_timeout, agent_warning=_agent_warning, task_id=_turn_task_id,
-            process_baseline=_turn_process_baseline, worker_done=threading.Event(),
-            timeout_fired=threading.Event(), cleanup_lock=threading.Lock(),
-            is_current=(
-                (lambda: self._is_session_run_current(session_key, run_generation))
-                if run_generation is not None
-                else (lambda: True)
-            ),
-        )
-
-        def _run_sync_with_timeout_lifecycle():
-            try:
-                return run_sync()
-            finally:
-                worker.worker_done.set()
-                # `.turn.agent` stays reachable until the *next* turn is claimed; clearing the
-                # ownership markers now means a /stop on the finished turn no longer reaps background
-                # work it left running.
-                # `.turn.agent` on the session state is only reset to _AGENT_PENDING_SENTINEL when the
-                # *next* turn is claimed (see _session_state(...).turn.agent = ... at claim time), so a
-                # stale reference to this exact agent instance stays reachable from
-                # _interrupt_and_clear_session() until then. See #76115.
-                _finished_agent = agent_holder[0] if agent_holder else None
-                if _finished_agent is not None:
-                    _finished_agent._gateway_turn_process_task_id = ""
-                    _finished_agent._gateway_turn_process_baseline = frozenset()
-
-        if _agent_timeout is not None:
-            threading.Thread(
-                target=_watch_gateway_turn_inactivity,
-                kwargs={
-                    "agent_holder": agent_holder, "timeout": _agent_timeout, "poll_interval": 5.0,
-                    **self._reaper_kwargs(worker),
-                },
-                name=f"gateway-turn-watchdog-{_turn_task_id[:12]}",
-                daemon=True,
-            ).start()
-        from gateway.session_runtime_workers import start_turn_worker
-        start_turn_worker(self, worker, agent_holder, _run_sync_with_timeout_lifecycle)
-        return worker
-
     @staticmethod
     def _reaper_kwargs(worker: GatewayRunner._RunAgentWorker) -> dict:
         """Shared kwargs of the watchdog + timeout-reaper threads."""
@@ -1573,6 +1509,14 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Delivery uses the finalized task result (empty/failure normalization), not raw ``result``.
         _delivery_result = response if isinstance(response, dict) else (result or {})
         first_response = _delivery_result.get("final_response", "")
+        if first_response and "MEDIA:" in first_response:
+            materialized = await self._materialize_media_for_delivery(
+                first_response, session_id=turn_ctx.session_id, session_key=session_key,
+            )
+            first_response = materialized.response
+            if materialized.failures:
+                first_response = self._remote_media_failure_response(first_response)
+        first_response = self._queued_followup_first_response_for_direct_send(first_response)
         _already_streamed = self._run_agent_stream_confirmed_final_delivery(
             _sc, first_response, previewed=bool(_delivery_result.get("response_previewed")),
         )
@@ -1892,6 +1836,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             logger.info("Suppressing normal final send for session %s: final delivery already confirmed (streamed=%s previewed=%s content_delivered=%s).", _sk, _streamed, _previewed, _content_delivered)
             # A stream send counted as shown on a timeout may be lost: the ledger resends it marked.
             response["already_sent"], response["delivery_uncertain"] = True, getattr(_sc, "delivery_uncertain", False) is True
+            if _sc and getattr(_sc, "message_id", None):
+                response["stream_message_id"] = str(_sc.message_id)
         elif not _transformed and _stale_finalized and _sc is not None:
             # Stale finalize: edit the streamed message up to the complete response (on failure the
             # normal send delivers). Not for split delivery — message_id is only the LAST chunk.
