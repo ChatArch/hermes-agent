@@ -70,10 +70,14 @@ def main(argv: list[str] | None = None) -> int:
             except ImportError:
                 from catalog_import import CatalogImportError, verify_imported_entries
             try:
-                mode, changed = verify_imported_entries(
+                mode, verified_entries = verify_imported_entries(
                     Path.cwd(), base="HEAD^1", tree="HEAD", pr_head="HEAD^2", head_ref=head_ref,
                 )
-                print(f"catalog admission: {mode}; entries={len(changed)}")
+                print(
+                    f"catalog admission: {mode}; verified_unchanged={len(verified_entries)} "
+                    "(skipping redundant upstream re-clone)"
+                )
+                changed = []
             except (CatalogImportError, OSError, subprocess.SubprocessError) as exc:
                 print(f"::error::catalog admission: {exc}")
                 return 1
