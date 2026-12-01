@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """Audit (and auto-fix) contributor email mappings for a PR branch.
 
-Mirrors the CI gate in .github/workflows/contributor-check.yml so salvage
-branches never bounce off the check-attribution job. Run it from the branch
+Mirrors the CI gate in .github/workflows/repo-guards.yml (its contributor-email
+step) so salvage branches never bounce off it. Run it from the branch
 you are about to push:
 
     python3 scripts/audit_pr_attribution.py            # report only
     python3 scripts/audit_pr_attribution.py --fix      # create mapping files
 
-Logic (kept in sync with contributor-check.yml):
-  - scans the full PR history and delegates only commits reachable from this
-    cycle's pinned and remotely verified official-main merge parents
+Logic (kept in sync with that repo-guards.yml step):
+  - scans ``git log $(git merge-base origin/main HEAD)..HEAD --format=%ae``
   - skips teknium/bot emails and ``<id>+<login>@users.noreply.github.com``
     (CI auto-resolves those)
   - everything else must have ``contributors/emails/<email>`` or a legacy
@@ -33,7 +32,6 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT))
 
 SKIP_SUBSTRINGS = (
     "teknium",
@@ -43,7 +41,7 @@ SKIP_SUBSTRINGS = (
     "anthropic.com",
     "cursor.com",
 )
-ID_NOREPLY_RE = re.compile(r"^[0-9]+\+[A-Za-z0-9-]+@users\.noreply\.github\.com$")
+ID_NOREPLY_RE = re.compile(r"\d+\+.+@users\.noreply\.github\.com$")
 BARE_NOREPLY_RE = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38})@users\.noreply\.github\.com$")
 
 
@@ -59,11 +57,9 @@ def run(*args: str, check: bool = True) -> str:
 
 
 def new_emails() -> list[str]:
-    from scripts.ci.official_import_authors import fork_authors
-
     base = run("git", "merge-base", "origin/main", "HEAD")
-    emails, _ = fork_authors(REPO_ROOT, base)
-    return emails
+    log = run("git", "log", f"{base}..HEAD", "--format=%ae", "--no-merges", check=False)
+    return sorted({e for e in log.splitlines() if e.strip()})
 
 
 def is_mapped(email: str) -> bool:
@@ -71,13 +67,18 @@ def is_mapped(email: str) -> bool:
         return True
     if ID_NOREPLY_RE.search(email):
         return True
-    if (REPO_ROOT / "contributors" / "emails" / email).is_file():
+    # Case-insensitive: the directory cannot hold two case variants of one email.
+    folded = email.casefold()
+    emails_dir = REPO_ROOT / "contributors" / "emails"
+    if emails_dir.is_dir() and any(p.name.casefold() == folded and p.is_file() for p in emails_dir.iterdir()):
         return True
-    # The effective map also carries one exact-case alias that cannot coexist
-    # with its sibling filename on a case-insensitive Windows checkout.
-    from scripts.releases.authors import AUTHOR_MAP, UNLINKED_AUTHOR_CREDITS
-
-    return email in AUTHOR_MAP or email in UNLINKED_AUTHOR_CREDITS
+    authors_py = REPO_ROOT / "scripts" / "releases" / "authors_legacy.py"
+    try:
+        if f'"{folded}"' in authors_py.read_text(encoding="utf-8-sig", errors="replace").casefold():
+            return True
+    except OSError:
+        pass
+    return False
 
 
 def gh_json(*args: str):

@@ -89,6 +89,17 @@ _ENV_RECREATED_NOTE = (
 )
 
 
+def _cwd_fallback_note(fallback: Any) -> str | None:
+    """Model-facing notice that the working directory was gone and the command ran elsewhere."""
+    if not isinstance(fallback, dict) or not fallback.get("used"):
+        return None
+    return (
+        f"Working directory {fallback.get('requested')} no longer exists or is not accessible; "
+        f"this command ran in {fallback['used']} instead, so relative paths resolved there. "
+        "Check where you are before anything destructive and `cd` to the intended directory explicitly."
+    )
+
+
 def _interpret_exit_code(command: str, exit_code: int) -> str | None:
     """Note for a non-zero exit code that is informational rather than an
     error (grep=1 "no matches", diff=1 "files differ", signal deaths), so the
@@ -149,8 +160,8 @@ def _apply_output_transform_hook(command, output, returncode, task_id, env_type)
 
 
 def _truncate_head_tail(output: str) -> str:
-    from tools.tool_output_limits import get_max_bytes
-    from tools.tool_output_truncate import truncate_head_tail
+    from tools.results import get_max_bytes
+    from tools.results import truncate_head_tail
     return truncate_head_tail(output, get_max_bytes())
 
 
@@ -193,11 +204,12 @@ def _redact_spill_file(path, total_chars, command) -> list[tuple[str, Any]]:
     return [("output_total_chars", total_chars), ("full_output_path", path), ("truncation_note", note)]
 
 
-def _verification_evidence(command, cwd, session_id, returncode, output) -> Optional[dict]:
+def _verification_evidence(command, cwd, session_id, returncode, output, pipeline_status=None) -> Optional[dict]:
     with _quiet("verification evidence recording"):
         from agent.verification_evidence import record_terminal_result
         evidence = record_terminal_result(command=command, cwd=cwd, session_id=session_id,
-                                          exit_code=returncode, output=output)
+                                          exit_code=returncode, output=output,
+                                          pipeline_status=pipeline_status)
         if evidence:
             return {k: evidence.get(k) for k in ("status", "kind", "scope", "canonical_command")}
     return None
@@ -207,10 +219,9 @@ def finalize_foreground_result(
     *, command: str, result: dict, env: Any, env_type: str, effective_task_id: str,
     task_id: Optional[str], session_id: Optional[str], session_key: str,
     workdir: Optional[str], command_cwd: Optional[str], approval_note: Optional[str],
-    route_snapshot=None,
 ) -> str:
     """Turn a raw ``env.execute`` result into the tool's JSON result string."""
-    from gateway.ssh_switch_state import record_admitted_cwd
+    from tools.terminal_tool import record_session_cwd
 
     # Record the cwd this command finished in as THIS session's durable cwd —
     # only when the command actually reported it (an interrupted/killed command
@@ -222,7 +233,7 @@ def finalize_foreground_result(
     if (result or {}).get("cwd_observed"):
         observed_cwd = (result or {}).get("cwd") or getattr(env, "cwd", None)
     if not workdir and observed_cwd:
-        record_admitted_cwd(route_snapshot, session_key, observed_cwd)
+        record_session_cwd(session_key, observed_cwd)
 
     output = result.get("output", "")
     returncode = result.get("returncode", 0)
@@ -262,10 +273,11 @@ def finalize_foreground_result(
     optional_fields: list[tuple[str, Any]] = [
         ("cwd", changed_cwd),
         ("environment_recreated", _ENV_RECREATED_NOTE if result.get("environment_recreated") else None),
+        ("cwd_fallback", _cwd_fallback_note(result.get("cwd_fallback"))),
         *_redact_spill_file(result.get("full_output_path"), result.get("output_total_chars"), command),
         ("verification_evidence", _verification_evidence(
             command, command_cwd, session_id or task_id or effective_task_id or "default",
-            returncode, output)),
+            returncode, output, result.get("pipeline_status"))),
         ("approval", approval_note or None),
         ("exit_code_meaning", exit_note or None),
         ("hint", failure_hint or None),

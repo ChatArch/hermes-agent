@@ -4,14 +4,13 @@ Tests the _handle_background_command handler (run a prompt in a separate
 background session) across gateway messenger platforms.
 """
 
-import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from gateway.config import Platform
-from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
 
@@ -63,8 +62,52 @@ class TestRunBackgroundTask:
     """Tests for GatewayRunner._run_background_task (the actual execution)."""
 
     @pytest.mark.asyncio
+    async def test_delegated_result_is_delivered_before_background_task_ends(self, monkeypatch):
+        """A /bg session has no consumer for a detached completion (#140569)."""
+        import agent.subagents.spawn as dt
+        from gateway.session_context import async_delivery_supported, clear_session_vars, set_session_vars
+
+        runner = _make_runner()
+        adapter = AsyncMock()
+        adapter.toolsets_for_source = MagicMock(return_value=None)
+        adapter.extract_media = lambda text: ([], text)
+        adapter.extract_images = lambda text: ([], text)
+        runner.adapters[Platform.TELEGRAM] = adapter
+        parent = SimpleNamespace(_delegate_depth=0, _subagent_id=None)
+        monkeypatch.setattr(dt, "_build_child_agent", lambda **kw: SimpleNamespace(_subagent_id="child"))
+        monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **kw: {
+            "model": "test", "provider": None, "base_url": None, "api_key": None,
+            "api_mode": None, "command": None, "args": None,
+        })
+        monkeypatch.setattr(dt, "_run_single_child", lambda **kw: {
+            "task_index": 0, "status": "completed", "summary": "child work product",
+            "api_calls": 1, "duration_seconds": 0, "model": "test", "exit_reason": "completed",
+        })
+        detached = MagicMock(return_value={"delegation_id": "detached"})
+        monkeypatch.setattr("agent.subagents.background.dispatch_async_delegation_batch", detached)
+        agent = MagicMock()
+        agent.run_conversation.side_effect = lambda **kw: {
+            "final_response": dt.delegate_task(goal="inspect workspace", background=True, parent_agent=parent),
+            "messages": [],
+        }
+        tokens = set_session_vars(platform="telegram", chat_id="67890", async_delivery=True)
+        try:
+            with patch("gateway.run._resolve_runtime_agent_kwargs", return_value={"api_key": "test-key"}), \
+                 patch("gateway.run._load_gateway_config", return_value={}), \
+                 patch("run_agent.AIAgent", return_value=agent):
+                await runner._run_background_task("inspect workspace", _make_event().source, "bg_test")
+            assert async_delivery_supported() is True
+        finally:
+            clear_session_vars(tokens)
+
+        detached.assert_not_called()
+        assert "child work product" in json.dumps(adapter.send.call_args.kwargs)
+        agent.close.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_successful_task_sends_result(self):
-        """When the agent completes successfully, the result is sent."""
+        """When the agent completes successfully, the result is sent. No fixtures:
+        test_grid_sweep_gateway_diagnostics calls this method directly."""
         runner = _make_runner()
         mock_adapter = AsyncMock()
         mock_adapter.send = AsyncMock()
@@ -81,6 +124,18 @@ class TestRunBackgroundTask:
 
         mock_result = {"final_response": "Hello from background!", "messages": []}
 
+        from agent.agent_init import _init_prompt_cache_config
+        import hermes_cli.config
+
+        cache_ttls = []
+
+        def build_agent(**kwargs):
+            from types import SimpleNamespace
+            cache_agent = SimpleNamespace(_anthropic_prompt_cache_policy=lambda: (True, True), **kwargs)
+            _init_prompt_cache_config(cache_agent)
+            cache_ttls.append(cache_agent._cache_ttl)
+            return mock_agent_instance
+
         checkpoint_config = {
             "checkpoints": {
                 "enabled": True,
@@ -89,17 +144,22 @@ class TestRunBackgroundTask:
                 "max_file_size_mb": 3,
             }
         }
-        with patch("gateway.run._resolve_runtime_agent_kwargs", return_value={"api_key": "test-key"}), \
+        with pytest.MonkeyPatch.context() as mp, \
+             patch("gateway.run._resolve_runtime_agent_kwargs", return_value={"api_key": "test-key"}), \
              patch("gateway.run._load_gateway_config", return_value=checkpoint_config), \
              patch("run_agent.AIAgent") as MockAgent:
+            mp.setattr(hermes_cli.config, "load_config_readonly", dict)
+            mp.delenv("HERMES_SESSION_SOURCE", raising=False)
+            mp.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
             mock_agent_instance = MagicMock()
             mock_agent_instance.shutdown_memory_provider = MagicMock()
             mock_agent_instance.close = MagicMock()
             mock_agent_instance.run_conversation.return_value = mock_result
-            MockAgent.return_value = mock_agent_instance
+            MockAgent.side_effect = build_agent
 
             await runner._run_background_task("say hello", source, "bg_test")
 
+        assert cache_ttls == ["5m"]
         # Should have sent the result
         mock_adapter.send.assert_called_once()
         call_args = mock_adapter.send.call_args
@@ -114,57 +174,23 @@ class TestRunBackgroundTask:
         mock_agent_instance.close.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_background_task_materializes_ssh_media_before_extracting(self, tmp_path):
-        """Background-task results share the same MEDIA:ss contract as foreground replies."""
+    @pytest.mark.parametrize("surface, switch", [(True, True), (True, False), (False, False)])
+    async def test_task_takes_its_chats_daybreak_verdicts(self, surface, switch):
+        """A /bg agent is built outside the turn wiring; it carries its own chat's owner verdict and switch."""
         runner = _make_runner()
-        image = tmp_path / "background.png"
-        image.write_bytes(b"fake image bytes")
-
-        mock_adapter = AsyncMock()
-        mock_adapter.extract_media = MagicMock(side_effect=BasePlatformAdapter.extract_media)
-        mock_adapter.extract_images = MagicMock(side_effect=lambda text: ([], text))
-        mock_adapter.send = AsyncMock()
-        mock_adapter.send_image_file = AsyncMock()
-        mock_adapter.send_voice = AsyncMock()
-        mock_adapter.send_video = AsyncMock()
-        mock_adapter.send_document = AsyncMock()
-        runner.adapters[Platform.FEISHU] = mock_adapter
-        runner._materialize_media_for_delivery = AsyncMock(
-            return_value=SimpleNamespace(response=f"MEDIA:{image}", failures=())
-        )
-
-        source = SessionSource(
-            platform=Platform.FEISHU,
-            user_id="ou_user",
-            chat_id="oc_chat",
-            user_name="testuser",
-            thread_id="omt_thread",
-        )
-
-        mock_result = {
-            "final_response": "MEDIA:ssh://zhihong.oray/home/zhihong/background.png",
-            "messages": [],
-        }
-
+        adapter = AsyncMock()
+        adapter.extract_media = lambda text: ([], text)
+        adapter.extract_images = lambda text: ([], text)
+        runner.adapters[Platform.TELEGRAM] = adapter
+        runner._daybreak_surface = lambda source: surface
+        runner._load_daybreak = lambda source: switch
+        agent = MagicMock()
+        agent.run_conversation.return_value = {"final_response": "done", "messages": []}
         with patch("gateway.run._resolve_runtime_agent_kwargs", return_value={"api_key": "test-key"}), \
              patch("gateway.run._load_gateway_config", return_value={}), \
-             patch("run_agent.AIAgent") as MockAgent:
-            mock_agent_instance = MagicMock()
-            mock_agent_instance.shutdown_memory_provider = MagicMock()
-            mock_agent_instance.close = MagicMock()
-            mock_agent_instance.run_conversation.return_value = mock_result
-            MockAgent.return_value = mock_agent_instance
-
-            await runner._run_background_task("send qr", source, "bg_media")
-
-        runner._materialize_media_for_delivery.assert_awaited_once()
-        materialize_kwargs = runner._materialize_media_for_delivery.await_args.kwargs
-        assert materialize_kwargs["session_id"] == "bg_media"
-        assert materialize_kwargs["session_key"] == "agent:main:feishu:dm:oc_chat:omt_thread"
-        mock_adapter.send_image_file.assert_awaited_once()
-        assert mock_adapter.send_image_file.await_args.kwargs["image_path"] == str(image)
-        assert mock_adapter.send.await_count == 0
-
+             patch("run_agent.AIAgent", return_value=agent):
+            await runner._run_background_task("say hello", _make_event().source, "bg_test")
+        assert (agent.daybreak_surface, agent.daybreak) == (surface, switch)
 
 # ---------------------------------------------------------------------------
 # /bg in help and known_commands

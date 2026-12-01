@@ -8,12 +8,13 @@ import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 
-PROJECT_ROOT = Path(__file__).parent.parent.resolve()
+from hermes_cli._startup_fast import project_root_str
+
+PROJECT_ROOT = Path(project_root_str())
 
 from hermes_cli.auth import AuthError, resolve_provider
 from hermes_cli.colors import Colors, color
 from hermes_cli.config import get_env_path, get_env_value, get_hermes_home, load_config
-from hermes_cli.diagnostic_logging import PrivateDiagnosticLogger
 from hermes_cli.config_defaults import DEFAULT_SANDBOX_IMAGE, DEFAULT_VERCEL_IMAGE
 from hermes_cli.models import provider_label
 from hermes_cli.runtime_provider import resolve_requested_provider
@@ -21,8 +22,6 @@ from hermes_cli.vercel_auth import describe_vercel_auth
 from hermes_cli.status_auth import (  # renderers wired into _SECTIONS below
     _render_api_keys, _render_apikey_providers, _render_auth_providers, _render_nous_gateway)
 from hermes_constants import OPENROUTER_MODELS_URL
-
-_failure_logger = PrivateDiagnosticLogger(__name__)
 
 
 def check_mark(ok: bool) -> str:
@@ -134,14 +133,16 @@ def _render_header(ctx):
     paused = _estop_status_line()
     if paused:
         _banner((paused,), Colors.YELLOW, Colors.BOLD)
+    from hermes_cli.profiles_run_elsewhere import keys_note_for_this_home
+    if note := keys_note_for_this_home():  # a profile a plugin runs elsewhere: why its keys show as not set
+        _banner((f"  {note}",), Colors.YELLOW)
 
 
 def _load_ctx_config(ctx) -> None:
     """Load config.yaml into the shared context (fail-soft)."""
     try:
         ctx.config = load_config()
-    except Exception as exc:
-        _failure_logger.warning("Status configuration unavailable; retaining empty display context", exc_info=exc)
+    except Exception:
         ctx.config = {}
 
 
@@ -262,8 +263,7 @@ def _cron_summary() -> str:
         # that plain utf-8 json.load rejects.
         jobs = _load_json(jobs_file, "utf-8-sig").get("jobs", [])
         return f"{sum(1 for j in jobs if j.get('enabled', True))} active, {len(jobs)} total"
-    except Exception as exc:
-        _failure_logger.warning("Status job metadata unavailable; retaining unreadable display", exc_info=exc)
+    except Exception:
         return "(error reading jobs file)"
 
 
@@ -277,18 +277,15 @@ def _render_sessions(ctx):
     # Gateway session count: state.db is the source of truth; fall back to sessions.json for
     # pre-migration installs.
     try:
-        from hermes_state import SessionDB
-        db = SessionDB(db_path=get_hermes_home() / "state.db", read_only=True)
-        try:
-            gateway_rows = db.list_gateway_sessions(active_only=True) or []
-        finally:
-            db.close()
+        from persistence_assembly import open_persistence_reader
+        with open_persistence_reader(get_hermes_home()) as store:
+            gateway_rows = store.sessions.list_gateway_sessions(active_only=True)
     except Exception:
         gateway_rows = []
 
     if gateway_rows:
         _kv("Active:", f"{len(gateway_rows)} session(s)")
-        freshest = max((float(r.get("last_active") or 0) for r in gateway_rows), default=0.0)
+        freshest = max((float(r.last_active or 0) for r in gateway_rows), default=0.0)
         if freshest > 0:
             from hermes_cli.timefmt import relative_time
             print(f"  Last activity:{relative_time(freshest):>13}")
@@ -388,8 +385,7 @@ def _summary_row(label: str, probe, empty: str) -> None:
     """One summary row; a failing probe degrades only its own row."""
     try:
         values = list(dict.fromkeys(probe()))
-    except Exception as exc:
-        _failure_logger.warning("Status component probe unavailable; retaining unknown display", exc_info=exc)
+    except Exception:
         values = None
     _kv(label, "unknown" if values is None else ", ".join(values) or empty)
 
@@ -405,8 +401,7 @@ def _render_summary(ctx):
     try:
         running, text = _gateway_state()
         _kv_flag("Gateway:", running, text, text)
-    except Exception as exc:
-        _failure_logger.warning("Status gateway metadata unavailable; retaining unknown display", exc_info=exc)
+    except Exception:
         _kv("Gateway:", "unknown")
     _summary_row("Platforms:", _connected_platform_labels, "none configured")
     _kv("Jobs:", _cron_summary())

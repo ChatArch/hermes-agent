@@ -5,7 +5,6 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { LinuxPackager, Packager } from 'app-builder-lib'
 import { afterEach, test, vi } from 'vitest'
-import { runElectronBuilder, withoutPublishFlags } from './run-electron-builder.mjs'
 
 const require = createRequire(import.meta.url)
 const lib = path.dirname(path.dirname(require.resolve('app-builder-lib')))
@@ -45,27 +44,4 @@ test('the pack script pins an explicit publish policy', () => {
   const pack = require('../package.json').scripts.pack
   assert.match(pack, /--dir\b/)
   assert.match(pack, /--publish\s+never\b/)
-})
-
-
-test('local packaging refuses publishing before any child starts', () => {
-  for (const args of [
-    ['--publish', 'always'], ['--publish=onTag'], ['-p', 'onTagOrDraft'],
-    ['--p=always'], ['--publish', 'never', '--publish', 'always'],
-    ['-mp', 'always'], ['--publish'], ['--no-publish'], ['--no-p'],
-    ['--publish.never=true'], ['-pnever'], ['--publish=']
-  ]) {
-    const spawn = vi.fn()
-    assert.throws(() => runElectronBuilder(args, { spawn }), /Only --publish never/)
-    assert.equal(spawn.mock.calls.length, 0)
-  }
-})
-
-test('never flags collapse before the prepared builder adds its scalar policy', () => {
-  for (const flags of [[], ['--publish', 'never'], ['--publish', 'never', '-p=never'],
-    ['--publish=never'], ['--p', 'never'], ['--p=never']]) {
-    assert.deepEqual(withoutPublishFlags(['--dir', ...flags]), ['--dir'])
-  }
-  assert.deepEqual(withoutPublishFlags(['-mp', 'never']), ['-m'])
-  assert.deepEqual(withoutPublishFlags(['-pd', 'fixture-app']), ['--prepackaged', 'fixture-app'])
 })

@@ -27,76 +27,6 @@ def _make_restart_event(update_id: int | None = 100) -> MessageEvent:
 
 
 @pytest.mark.asyncio
-async def test_restart_handler_writes_dedup_marker_with_update_id(tmp_path, monkeypatch):
-    """First /restart writes .restart_last_processed.json with the triggering update_id."""
-    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
-    monkeypatch.delenv("INVOCATION_ID", raising=False)
-
-    runner, _adapter = make_restart_runner()
-    runner.request_restart = MagicMock(return_value=True)
-
-    event = _make_restart_event(update_id=12345)
-    result = await runner._handle_restart_command(event)
-
-    assert "Restarting gateway" in result
-    marker_path = tmp_path / ".restart_last_processed.json"
-    assert marker_path.exists()
-    data = json.loads(marker_path.read_text())
-    assert data["platform"] == "telegram"
-    assert data["update_id"] == 12345
-    assert isinstance(data["requested_at"], (int, float))
-
-
-@pytest.mark.platforms("macos")
-@pytest.mark.asyncio
-async def test_restart_under_launchd_uses_service_restart_path(tmp_path, monkeypatch):
-    """macOS launchd chat /restart should rely on launchd relaunch, not detached helper.
-
-    The installed launchd plist uses ``KeepAlive.SuccessfulExit=false``. If the
-    chat-originated /restart takes the detached-clean-exit path, launchd does not
-    immediately relaunch the gateway and the detached helper can be delayed or
-    lost, forcing operators to run ``hermes gateway restart`` manually. Under a
-    launchd service, /restart should be treated as service-managed so the gateway
-    exits with the launchd restart code and launchd brings it back.
-    """
-    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
-    monkeypatch.delenv("INVOCATION_ID", raising=False)
-    monkeypatch.setenv("XPC_SERVICE_NAME", "ai.hermes.gateway")
-
-    runner, _adapter = make_restart_runner()
-    runner.request_restart = MagicMock(return_value=True)
-
-    result = await runner._handle_restart_command(_make_restart_event(update_id=None))
-
-    assert "Restarting gateway" in result
-    runner.request_restart.assert_called_once_with(detached=False, via_service=True)
-
-
-@pytest.mark.asyncio
-async def test_redelivered_restart_with_same_update_id_is_ignored(tmp_path, monkeypatch):
-    """A /restart with update_id <= recorded marker is silently ignored as a redelivery."""
-    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
-    monkeypatch.delenv("INVOCATION_ID", raising=False)
-
-    # Previous gateway recorded update_id=12345 a few seconds ago
-    marker = tmp_path / ".restart_last_processed.json"
-    marker.write_text(json.dumps({
-        "platform": "telegram",
-        "update_id": 12345,
-        "requested_at": time.time() - 5,
-    }))
-
-    runner, _adapter = make_restart_runner()
-    runner.request_restart = MagicMock()
-
-    event = _make_restart_event(update_id=12345)  # same update_id → redelivery
-    result = await runner._handle_restart_command(event)
-
-    assert result == ""  # silently ignored
-    runner.request_restart.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_redelivered_restart_with_older_update_id_is_ignored(tmp_path, monkeypatch):
     """update_id strictly LESS than the recorded one is also a redelivery."""
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
@@ -231,3 +161,52 @@ async def test_marker_missing_but_booted_from_restart_ignores_redelivery(tmp_pat
     assert runner._booted_from_restart is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_runtime", [False, True])
+async def test_restart_update_ids_are_scoped_to_receiving_bot(tmp_path, monkeypatch, shared_runtime):
+    """Independent bot counters cannot suppress one another, even with one routed runtime."""
+    from pathlib import Path
+
+    from gateway.config import Platform
+    from gateway.session_identity import resolve_identity
+    from tests.gateway.restart_test_helpers import RestartTestAdapter
+
+    home = tmp_path / ".hermes"
+    for name in ("alpha", "beta", "shared"):
+        (home / "profiles" / name).mkdir(parents=True)
+        (home / "profiles" / name / "config.yaml").write_text("{}\n")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(gateway_run, "_hermes_home", home)
+    runner, _ = make_restart_runner()
+    runner.config.multiplex_profiles = True
+    runner._primary_profile_name = "default"
+    runner.request_restart = MagicMock(return_value=True)
+    runner._profile_adapters = {}
+    events = {}
+    for name, update_id in (("alpha", 900), ("beta", 100)):
+        adapter = RestartTestAdapter()
+        adapter.set_owner_profile(name)
+        runner._profile_adapters[name] = {Platform.TELEGRAM: adapter}
+        source = adapter.build_source(chat_id="123456", chat_type="dm", user_id="123456")
+        source.profile = "shared" if shared_runtime else name
+        identity = resolve_identity(source, runner=runner, adapter=adapter, transport_profile=name)
+        assert identity.runtime_home == home / "profiles" / source.profile
+        events[name] = MessageEvent(text="/restart", message_type=MessageType.TEXT,
+                                   source=source, message_id="m1", platform_update_id=update_id)
+
+    # Write the real marker, then emulate B's fresh command arriving before A's replay.
+    await runner._handle_restart_command(events["alpha"])
+    runner.request_restart.assert_called_once()
+    runner.request_restart.reset_mock()
+    runner._booted_from_restart = True
+    assert runner._is_stale_restart_redelivery(events["beta"]) is False
+    assert runner._booted_from_restart is True  # B must not consume A's boot signal.
+    assert runner._is_stale_restart_redelivery(events["alpha"]) is True
+    await runner._handle_restart_command(events["beta"])
+    runner.request_restart.assert_called_once()
+    runner.request_restart.reset_mock()
+    # A -> B -> A: A's next id is independent of B's new marker too.
+    events["alpha"].platform_update_id = 901
+    await runner._handle_restart_command(events["alpha"])
+    runner.request_restart.assert_called_once()

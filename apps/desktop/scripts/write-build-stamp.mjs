@@ -9,7 +9,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs"
 import { resolve, join, relative, posix } from "path"
 import productIdentity from "../product-identity.cjs"
-import { channelBuildRequest } from "../../../scripts/msix-shared.mjs"
+import { COMMIT_TAG_RE, channelBuildRequest, releaseVersion } from "../../../scripts/msix-shared.mjs"
 import { validateBundleEnvironment } from "./bundle-env.mjs"
 import { execFileSync } from "child_process"
 
@@ -35,7 +35,7 @@ function tryExec(argv, opts) {
 }
 
 export function fromCI(env = process.env) {
-  const sha = env.DESKTOP_SOURCE_COMMIT || env.GITHUB_SHA
+  const sha = env.GITHUB_SHA
   if (!sha) return null
   const branch = env.GITHUB_REF_NAME || env.GITHUB_HEAD_REF || null
   return {
@@ -97,8 +97,10 @@ export function resolveStamp({
     return { ...local, branch: null, source: 'channel-build', baseVersion: channelBuild.sourceVersion, channelBuild }
   }
   if (env.HERMES_BUILD_COMMIT) {
-    if (!/^[a-f0-9]{40}$/.test(env.HERMES_BUILD_COMMIT) || env.HERMES_PAYLOAD_TAG) {
-      throw new Error('Commit builds require an exact full SHA without a release tag')
+    // A commit build carries no release tag, or only its own claim tag (commit.<stamp>-vX.Y.Z).
+    if (!/^[a-f0-9]{40}$/.test(env.HERMES_BUILD_COMMIT)
+        || (env.HERMES_PAYLOAD_TAG && !COMMIT_TAG_RE.test(env.HERMES_PAYLOAD_TAG))) {
+      throw new Error('Commit builds require an exact full SHA and no release tag but their own claim')
     }
     const local = fromLocalGit(repoRoot, execFn)
     if (!local || local.commit !== env.HERMES_BUILD_COMMIT) {
@@ -111,17 +113,6 @@ export function resolveStamp({
 
 export function isFallbackCommit(commit) {
   return typeof commit === "string" && /^0{7,40}$/.test(commit)
-}
-
-export function resolveRepository({ env = process.env, repoRoot = REPO_ROOT, execFn = tryExec } = {}) {
-  const remote = execFn(["git", "remote", "get-url", "origin"], { cwd: repoRoot })
-  const fromRemote = remote?.match(/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+\/[^/]+?)(?:\.git)?\/?$/)?.[1]
-  const repository = env.DESKTOP_SOURCE_REPOSITORY || env.GITHUB_REPOSITORY || fromRemote ||
-    JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")).repository.url.match(/github\.com\/([^/]+\/[^/]+?)\.git$/)?.[1]
-  if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(repository)) {
-    throw new Error("Cannot resolve a safe GitHub source repository for the desktop stamp")
-  }
-  return repository
 }
 
 /** Qualify desktop CLI files before the immutable runtime paths are baked.
@@ -203,8 +194,6 @@ function main() {
     ? stageDesktopLaunchers(join(OUT_DIR, 'agent-payload'))
     : null
   const built = buildStampPayload(stamp, process.env, process.platform, payload)
-  built.repository = resolveRepository()
-  built.version = process.env.DESKTOP_RELEASE_VERSION || JSON.parse(readFileSync(join(DESKTOP_ROOT, "package.json"), "utf8")).version
   writeDesktopStamp(OUT_DIR, built)
   console.log(
     "[write-build-stamp] wrote " +
@@ -222,20 +211,19 @@ function main() {
  */
 export function buildStampPayload(stamp, env = process.env, platform = process.platform, payload = null) {
   const variant = (env.HERMES_DESKTOP_VARIANT || "").trim()
-  const legacyVersion = env.DESKTOP_RELEASE_VERSION || null
-  if (legacyVersion && !/^\d+\.\d+\.\d+$/.test(legacyVersion)) {
-    throw new Error('Invalid desktop release version')
-  }
   const channelBuild = channelBuildRequest(env)
   if (channelBuild && (stamp.commit !== channelBuild.commit || stamp.dirty)) throw new Error('Channel build identity does not match stamp')
   const commitBuild = env.HERMES_BUILD_COMMIT || null
   if (commitBuild && (!/^[a-f0-9]{40}$/.test(commitBuild) || commitBuild !== stamp.commit)) {
     throw new Error('Commit build identity does not match the stamp commit')
   }
-  if (commitBuild && env.HERMES_PAYLOAD_TAG) {
+  if (commitBuild && env.HERMES_PAYLOAD_TAG && !COMMIT_TAG_RE.test(env.HERMES_PAYLOAD_TAG)) {
     throw new Error('Commit builds cannot also set a release tag')
   }
-  const version = env.HERMES_PAYLOAD_VERSION || (env.HERMES_PAYLOAD_TAG || '').replace(/^v/, '') || null
+  if (!commitBuild && COMMIT_TAG_RE.test(env.HERMES_PAYLOAD_TAG || '')) {
+    throw new Error('A commit build tag requires HERMES_BUILD_COMMIT (the commit identity)')
+  }
+  const version = env.HERMES_PAYLOAD_VERSION || releaseVersion(env.HERMES_PAYLOAD_TAG) || null
   // The bundle's baked runtime defaults/clears, recorded as data so the smoke
   // driver can predict the app's resolved Hermes home without reimplementing
   // the banner. Only commit bundles carry one, but the field is harmless when
@@ -249,7 +237,7 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
     dirty: stamp.dirty,
     source: channelBuild ? 'channel-build' : commitBuild ? 'commit-build' : stamp.source,
     commitDate: stamp.commitDate ?? null,
-    baseVersion: legacyVersion ?? channelBuild?.sourceVersion ?? stamp.baseVersion ?? version?.split('-')[0] ?? null,
+    baseVersion: channelBuild?.sourceVersion ?? stamp.baseVersion ?? version?.split('-')[0] ?? null,
     displayVersion: channelBuild
       ? `${channelBuild.sourceVersion} (${channelBuild.channel} #${channelBuild.sequence}, ${channelBuild.commit.slice(0, 7)})`
       : stamp.displayVersion ?? version,
@@ -264,23 +252,24 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
     base.displayVersion = channelBuild.version
   }
   if (variant === 'bundled') base.receiverProtocol = 1
+  if (variant === 'bundled' && platform === 'darwin') base.signedDmg = true
 
   const updateMechanism = {
     '': 'self',
     bootstrap: 'self',
     store: 'microsoft-store',
-    bundled: { win32: 'app-installer', darwin: 'electron-updater' }[platform] || 'external',
+    // Linux bundles ship only an AppImage; the app falls back to external when it runs as anything else.
+    bundled: { win32: 'app-installer', darwin: 'electron-updater', linux: 'electron-updater' }[platform] || 'external',
     light: platform === 'darwin' ? 'electron-updater' : 'external'
   }[variant]
   if (!updateMechanism) throw new Error(`Unknown desktop variant: ${variant}`)
-  if (channelBuild && updateMechanism === 'external') throw new Error('Channel builds require a supported native update owner')
+  if (channelBuild && (updateMechanism === 'external' || platform === 'linux')) throw new Error('Channel builds require a supported native update owner')
   const bundled = variant === 'bundled' || variant === 'store'
   if (bundled && !payload?.runtime?.commands?.hermes) {
     throw new Error('PM payload has no completed launch contract; stage the bundle before packaging')
   }
   return {
     ...base,
-    ...(legacyVersion ? { version: legacyVersion } : {}),
     payload: variant === "store" ? "bundled" : variant || "bootstrap",
     distribution: "desktop-app",
 

@@ -14,13 +14,10 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-from hermes_cli.diagnostic_logging import PrivateDiagnosticLogger
-
 from . import shared_metrics_contract as contract
 from .shared_metrics_contract import _bucket, _non_negative_number
 
 logger = logging.getLogger(__name__)
-_failure_logger = PrivateDiagnosticLogger(__name__)
 
 _TOKEN_THRESHOLDS = (
     (2_000, "lt_2k"), (10_000, "2k_to_10k"), (50_000, "10k_to_50k"), (200_000, "50k_to_200k"),
@@ -45,7 +42,7 @@ CACHE_TTL_S = 300.0
 _SPENT_TURNS_KEPT = 64
 _PENDING_OUTPUTS_ATTR = "_shared_metrics_tool_outputs"
 _PENDING_OUTPUTS_MAX = 256
-# The one notice tools/tool_output_truncate.py writes when terminal, execute_code or MCP output was
+# The one notice tools/results.py writes when terminal, execute_code or MCP output was
 # cut down inside the tool, before Hermes ever saw the full text.
 _TOOL_TRUNCATION_NOTICE = re.compile(r"\[[A-Z_ ]{1,32} TRUNCATED - [\d,]{1,20} chars omitted out of ([\d,]{1,20}) total\]")
 _NOTICE_MIN_CHARS = 1_000
@@ -361,7 +358,6 @@ def record_prompt_rebuild(agent: Any, stored_prompt: Any, stored_state: str, reb
             (stored := identity_line_value(stored_prompt, label)) and stored != str(getattr(agent, attr, "") or "").strip()
             for label, attr in (("Model", "model"), ("Provider", "provider"))
         )
-    except Exception as exc:
-        _failure_logger.warning("Shared-metrics prompt identity lookup failed; retaining rebuild classification", exc_info=exc)
+    except Exception:
         switched = False
     record_cache_break(agent, "model_switch" if switched else "system_prompt_rebuild")

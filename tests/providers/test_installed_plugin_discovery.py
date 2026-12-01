@@ -9,8 +9,10 @@ discovery keeps its hands off every other plugin in that directory.
 
 from __future__ import annotations
 
+import os
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -75,8 +77,7 @@ def test_other_plugins_in_the_flat_directory_are_left_to_the_plugin_manager(herm
     from providers import get_provider_profile, list_providers
 
     assert not [p for p in list_providers() if p.name in ("other-standalone", "manifestless", "broken-manifest")]
-    assert get_provider_profile("copilot-acp") is not None  # bundled set still intact
-    assert get_provider_profile("openrouter") is not None
+    assert get_provider_profile("openrouter") is not None  # bundled set still intact
 
 
 def test_disabled_plugins_are_never_imported_or_registered(hermes_home):
@@ -85,6 +86,8 @@ def test_disabled_plugins_are_never_imported_or_registered(hermes_home):
         "plugins:\n  disabled:\n    - installed-acp\n    - model-providers/nested-acp\n", encoding="utf-8")
     _write_plugin(hermes_home / "plugins" / "installed-acp", name="installed-acp",
                   manifest='name: installed-acp\nkind: "model-provider"\n')
+    _write_plugin(hermes_home / "plugins" / "kept-acp", name="kept-acp",
+                  manifest='name: kept-acp\nkind: "model-provider"\n')
     _write_plugin(hermes_home / "plugins" / "model-providers" / "nested-acp", name="nested-acp",
                   manifest="name: nested-acp\nkind: model-provider\n")
     from providers import get_provider_profile, list_providers
@@ -95,6 +98,7 @@ def test_disabled_plugins_are_never_imported_or_registered(hermes_home):
     assert get_provider_profile("nested-acp") is None
     assert not [m for m in sys.modules if "installed_acp" in m or "nested_acp" in m]  # no import side effects
     assert get_provider_profile("openrouter") is not None  # bundled set unaffected
+    assert get_provider_profile("kept-acp").base_url == "acp://kept-acp"
 
 
 def test_disabled_by_manifest_name_when_directory_name_differs(hermes_home):
@@ -110,14 +114,19 @@ def test_disabled_by_manifest_name_when_directory_name_differs(hermes_home):
     assert not [m for m in sys.modules if "directsdk_experimental" in m]
 
 
-def test_enabled_plugin_still_discovered_when_another_is_disabled(hermes_home):
-    (hermes_home / "config.yaml").write_text(
-        "plugins:\n  disabled:\n    - disabled-acp\n", encoding="utf-8")
-    _write_plugin(hermes_home / "plugins" / "disabled-acp", name="disabled-acp",
-                  manifest='name: disabled-acp\nkind: "model-provider"\n')
-    _write_plugin(hermes_home / "plugins" / "kept-acp", name="kept-acp",
-                  manifest='name: kept-acp\nkind: "model-provider"\n')
-    from providers import get_provider_profile
+def test_enabling_a_disabled_plugin_finds_it_without_touching_the_plugin_dirs(hermes_home, monkeypatch):
+    # Desktop's Plugins page edits only config.yaml; the plugin dirs keep their settled mtimes.
+    import providers
 
-    assert get_provider_profile("disabled-acp") is None
-    assert get_provider_profile("kept-acp").base_url == "acp://kept-acp"
+    monkeypatch.setattr(providers, "_PLUGIN_DIR_STAMP_TTL_SECONDS", 0.0)
+    config = hermes_home / "config.yaml"
+    config.write_text("plugins:\n  disabled:\n    - installed-acp\n", encoding="utf-8")
+    _write_plugin(hermes_home / "plugins" / "installed-acp", name="installed-acp",
+                  manifest="name: installed-acp\nkind: model-provider\n")
+    settled = time.time() - 60
+    os.utime(hermes_home / "plugins", (settled, settled))
+    assert providers.get_provider_profile("installed-acp") is None
+
+    config.write_text("plugins:\n  disabled: []\n", encoding="utf-8")
+
+    assert providers.get_provider_profile("installed-acp").base_url == "acp://installed-acp"

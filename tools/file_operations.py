@@ -18,7 +18,6 @@ import json
 import logging
 import secrets
 import time
-import unicodedata
 from abc import ABC, abstractmethod
 from typing import Optional, Dict
 from pathlib import Path
@@ -28,7 +27,8 @@ from agent.file_safety import get_write_denied_error
 from tools.file_operations_common import (
     ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings, _strip_bom,
-    _strip_terminal_fence_leaks, normalize_read_pagination, normalize_search_pagination)
+    _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination,
+    normalize_search_pagination)
 from tools.file_operations_lint import LINTERS_INPROC, LintMixin, _FAIL_CLOSED_INPROC_EXTS
 from tools.file_operations_search import SearchMixin
 from tools import file_operations_native as _native_io
@@ -152,6 +152,15 @@ MISSING_SENTINEL = "__hermes_missing__"
 _READ_SENTINEL_PREFIX = "__HERMES_RF_"
 _WRITE_SENTINEL_PREFIX = "__HERMES_WF_"
 _BYTES_SENTINEL_PREFIX = "__HERMES_RB_"
+
+# read_file_raw loads the whole file into memory (no paging). Cap it so a huge
+# target - reached via the write path's per-path lock, among others - can't
+# exhaust memory; callers that need a slice should use the paginated read.
+_RAW_READ_MAX_BYTES = 50 * 1024 * 1024
+
+
+class _TooLarge(ExecuteResult):
+    """A byte-exact read refused for exceeding its cap (a read failure, never "not found")."""
 
 
 def _new_sentinel(prefix: str) -> str:
@@ -277,14 +286,6 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
     def _head(self, path: str, nbytes: int) -> ExecuteResult:
         return self._exec(f"head -c {nbytes} {self._escape_shell_arg(path)} 2>/dev/null")
 
-    def _run_python_snippet(self, snippet: str) -> ExecuteResult:
-        """Run ``snippet`` via the backend's ``python3``, retrying with ``python``
-        when only that name exists (Windows / older systems)."""
-        result = self._exec(f"python3 -c {self._escape_shell_arg(snippet)}")
-        if result.exit_code != 0 and "python3" in (result.stdout or ""):
-            result = self._exec(f"python -c {self._escape_shell_arg(snippet)}")
-        return result
-
     def _fenced_read(self, body: str, *more: str) -> tuple[Optional[list[str]], Optional[int], ExecuteResult]:
         """Run BODY, then each of MORE, each in its own sentinel-delimited segment; return (those
         segments, BODY's exit status, reply).
@@ -339,14 +340,20 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return None
         return self._decode_base64_sample(segments[0])
 
-    def _read_exact_bytes(self, path: str) -> tuple[Optional[bytes], Optional[ExecuteResult]]:
+    def _read_exact_bytes(self, path: str, max_bytes: Optional[int] = None,
+                          ) -> tuple[Optional[bytes], Optional[ExecuteResult]]:
         """The file's bytes exactly, for the edit paths that write back every line they did not touch.
 
         The text transport cannot carry them: it decodes with errors="replace", so a byte UTF-8 cannot
         decode comes back as U+FFFD and the edit then persists it. A native read on the local POSIX host,
         else base64 over the transport; ``(None, result)`` hands back the failed shell read for the
         caller's message. Only a regular file gets a native open (a FIFO would block this thread); the
-        rest take the shell path and its timeout, as before."""
+        rest take the shell path and its timeout, as before. Past *max_bytes* the read is refused, and
+        the native read stops one byte after it, so a file that grew past its size probe never lands
+        in memory whole."""
+        too_large = None if max_bytes is None else _TooLarge(
+            stdout=f"{path}: file is too large (over {max_bytes:,} bytes); read a range with offset/limit",
+            exit_code=1)
         if self._native_read_enabled():
             import stat as _stat
             full = path if os.path.isabs(path) else os.path.join(
@@ -360,7 +367,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 try:
                     if _stat.S_ISREG(os.fstat(fd).st_mode):
                         with open(fd, "rb", closefd=False) as fh:
-                            return fh.read(), None
+                            data = fh.read() if max_bytes is None else fh.read(max_bytes + 1)
+                        return (None, too_large) if max_bytes is not None and len(data) > max_bytes else (data, None)
                 finally:
                     os.close(fd)
             except OSError:
@@ -371,7 +379,9 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         # which the edit paths then write back. The file's own byte count travels beside it: output
         # INSIDE the fence decodes too, so only a read that matches it is ever handed to a writer.
         arg = self._escape_shell_arg(path)
-        segments, read_rc, result = self._fenced_read(f"base64 < {arg}", f"wc -c < {arg}")
+        # ``head -c`` bounds the transfer itself, so a stale size probe cannot pull the whole file.
+        segments, read_rc, result = self._fenced_read(
+            self._bounded("base64", arg, max_bytes), f"wc -c < {arg}")
         garbled = ExecuteResult(stdout=f"{path}: the backend returned a garbled byte-exact read", exit_code=1)
         if segments is None:
             # No fenced reply: the command never ran as written (a wrapper ``cd`` failed, the backend
@@ -380,16 +390,25 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         if read_rc is None:
             return None, garbled
         if read_rc == 127:  # no base64 on this backend (busybox, distroless): try the hex transport
-            return self._read_exact_bytes_hex(path)
+            data, failed = self._read_exact_bytes_hex(path, max_bytes)
+            return (None, too_large) if isinstance(failed, _TooLarge) else (data, failed)
         payload, size = segments
         if read_rc != 0:
             # stderr is merged into the fenced segment, so that segment holds base64's own diagnostic
             # ("No such file or directory", "Permission denied"): keep it for the caller's message.
             return None, self._failed_read(path, payload, read_rc)
         data = self._decode_base64_sample(payload)
+        if data is not None and max_bytes is not None and len(data) > max_bytes:
+            return None, too_large  # before the size match: a capped read is shorter than wc -c
         if data is None or not self._matches_size(data, size):  # stray output: refuse, never echo it back
             return None, garbled
         return data, None
+
+    @staticmethod
+    def _bounded(encoder: str, arg: str, max_bytes: Optional[int]) -> str:
+        """*encoder* over the file at *arg*, behind ``head -c`` one byte past *max_bytes* when there is a cap.
+        The redirect wraps the whole pipeline so a failed open still sets the read's exit status."""
+        return f"{encoder} < {arg}" if max_bytes is None else f"{{ head -c {max_bytes + 1} | {encoder}; }} < {arg}"
 
     @staticmethod
     def _failed_read(path: str, payload: str, read_rc: int) -> ExecuteResult:
@@ -397,7 +416,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return ExecuteResult(stdout=_strip_terminal_fence_leaks(payload).strip() or f"{path}: exit {read_rc}",
                              exit_code=read_rc)
 
-    def _read_exact_bytes_hex(self, path: str) -> tuple[Optional[bytes], Optional[ExecuteResult]]:
+    def _read_exact_bytes_hex(self, path: str, max_bytes: Optional[int] = None,
+                              ) -> tuple[Optional[bytes], Optional[ExecuteResult]]:
         """``od`` fallback for a backend without ``base64``, fenced the same way.
 
         ``read_file_raw`` is the edit paths' source read AND, through ``_apply_add``, their
@@ -406,7 +426,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         present in busybox; when it is missing too the caller gets a transport error, never a
         not-found."""
         arg = self._escape_shell_arg(path)
-        segments, read_rc, result = self._fenced_read(f"od -An -v -tx1 < {arg}", f"wc -c < {arg}")
+        segments, read_rc, result = self._fenced_read(
+            self._bounded("od -An -v -tx1", arg, max_bytes), f"wc -c < {arg}")
         unavailable = ExecuteResult(
             stdout=f"{path}: this backend has neither base64 nor od, so a byte-exact read is unavailable",
             exit_code=1)
@@ -421,6 +442,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             data = bytes.fromhex("".join(_strip_terminal_fence_leaks(payload).split()))
         except ValueError:
             data = None
+        if data is not None and max_bytes is not None and len(data) > max_bytes:
+            return None, _TooLarge(exit_code=1)
         if data is None or not self._matches_size(data, size):
             return None, ExecuteResult(stdout=f"{path}: the backend returned a garbled byte-exact read",
                                        exit_code=1)
@@ -442,12 +465,12 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return None
 
     @staticmethod
-    def _is_likely_binary_bytes(
-        sample: bytes,
-        *,
-        allow_truncated_tail: bool = True,
-    ) -> bool:
-        """Byte-layer binary detection (the boundary for the #80308 class).
+    def _is_likely_binary_bytes(sample: bytes) -> bool:
+        """Byte-layer binary detection: text iff valid UTF-8, allowing one incomplete
+        multibyte sequence at the very end (artifact of the byte-boundary cut).
+        NUL bytes or mid-stream invalid UTF-8 stay read-only so a read→edit→write
+        round-trip never rewrites undecodable bytes as U+FFFD; a file that
+        legitimately CONTAINS U+FFFD is valid UTF-8 and reads as text.
 
         See #80308.
         """
@@ -459,15 +482,9 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             sample.decode("utf-8")
             return False
         except UnicodeDecodeError as exc:
-            # Only an actually incomplete UTF-8 sequence at a sampled boundary
-            # is text. Invalid trailing bytes such as FF are binary even though
-            # their error offset also falls in the last three bytes.
-            if (
-                allow_truncated_tail
-                and exc.reason == "unexpected end of data"
-                and exc.end == len(sample)
-                and exc.start >= len(sample) - 3
-            ):
+            # UTF-8 sequences are at most 4 bytes: an error starting in the
+            # last 3 bytes with a clean prefix is a boundary cut, not binary.
+            if exc.start >= len(sample) - 3:
                 try:
                     sample[: exc.start].decode("utf-8")
                     return False
@@ -475,104 +492,18 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                     pass
             return True
 
-    def _is_likely_binary(
-        self,
-        path: str,
-        content_sample: str | None = None,
-        *,
-        raw_utf8_status: str | None = None,
-    ) -> bool:
-        """
-        Check if a file is likely binary.
-
-        Uses extension check (fast) + content analysis (fallback).
-        """
+    def _is_likely_binary(self, path: str, content_sample: str | None = None) -> bool:
+        """Legacy text-layer binary check: extension, else >30% non-printable chars."""
         if has_binary_extension(path):
             return True
         if content_sample:
-            # Undecodable bytes: the terminal env decodes stdout with
-            # errors="replace", so any non-UTF-8 byte arrives here already
-            # turned into U+FFFD. That char is "printable" (ord 65533), so the
-            # non-printable ratio below never catches it — and returning the
-            # lossy text would let a read→edit→write round-trip silently
-            # overwrite the original bytes with mojibake.
-            #
-            # A fixed-size byte sample can also end in the middle of a valid
-            # UTF-8 character, especially for Chinese/emoji Markdown over SSH;
-            # that *also* arrives as U+FFFD even though the file is text. When
-            # the caller has a raw-byte probe proving the sample is valid UTF-8
-            # apart from a partial trailing sequence, do not classify it as
-            # binary merely because the lossy terminal text contains U+FFFD.
-            if "\ufffd" in content_sample[:1000] and raw_utf8_status != "text":
+            # Undecodable bytes arrive as U+FFFD ("printable", so the ratio misses
+            # them); treat as binary so a round-trip can't write back mojibake.
+            if "\ufffd" in content_sample[:1000]:
                 return True
             non_printable = sum(1 for c in content_sample[:1000] if ord(c) < 32 and c not in '\n\r\t')
             return non_printable / min(len(content_sample), 1000) > 0.30
         return False
-
-    def _raw_utf8_sample_status(
-        self,
-        path: str,
-        sample_bytes: int = 1000,
-        file_size: Optional[int] = None,
-    ) -> Optional[str]:
-        """Classify the raw byte sample before terminal decoding loses detail.
-
-        Terminal environments return decoded stdout, so a byte-oriented
-        ``head -c`` sample can contain U+FFFD for two very different reasons:
-        genuinely invalid bytes, or a valid UTF-8 multibyte character cut at
-        the sample boundary. This raw probe inspects the same leading byte
-        window as the decoded sample so binary detection can distinguish a
-        true invalid byte from a sample that merely ended mid-codepoint.
-
-        Returns ``text``, ``invalid``, ``binary``, or ``None`` when probing is
-        unavailable. ``None`` is intentionally fail-closed by callers when the
-        decoded sample contains U+FFFD.
-        """
-
-        snippet = (
-            "import pathlib, sys\n"
-            "path = pathlib.Path(sys.argv[1])\n"
-            "sample_bytes = int(sys.argv[2])\n"
-            "file_size = int(sys.argv[3])\n"
-            "if file_size < 0:\n"
-            "    file_size = path.stat().st_size\n"
-            "data = path.open('rb').read(sample_bytes)\n"
-            "if b'\\x00' in data:\n"
-            "    print('binary'); sys.exit(0)\n"
-            "try:\n"
-            "    data.decode('utf-8')\n"
-            "except UnicodeDecodeError as exc:\n"
-            "    if (\n"
-            "        exc.reason == 'unexpected end of data'\n"
-            "        and exc.end == len(data)\n"
-            "        and file_size > len(data)\n"
-            "    ):\n"
-            "        try:\n"
-            "            data[:exc.start].decode('utf-8')\n"
-            "        except UnicodeDecodeError:\n"
-            "            print('invalid')\n"
-            "        else:\n"
-            "            print('text')\n"
-            "    else:\n"
-            "        print('invalid')\n"
-            "else:\n"
-            "    print('text')\n"
-        )
-        size_arg = str(file_size if file_size is not None else -1)
-        for python_cmd in ("python3", "python"):
-            result = self._exec(
-                f"{python_cmd} -c {self._escape_shell_arg(snippet)} "
-                f"{self._escape_shell_arg(path)} "
-                f"{self._escape_shell_arg(str(int(sample_bytes)))} "
-                f"{self._escape_shell_arg(size_arg)} 2>/dev/null"
-            )
-            if result.exit_code != 0:
-                continue
-            status = _strip_terminal_fence_leaks(result.stdout).strip().splitlines()
-            if status and status[-1] in {"text", "invalid", "binary"}:
-                return status[-1]
-        return None
-
 
     def _is_image(self, path: str) -> bool:
         return os.path.splitext(path)[1].lower() in IMAGE_EXTENSIONS
@@ -581,7 +512,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         """Prefix each line with a compact ``<n>|`` gutter, clamping long lines. Not
         fixed-width: padding cost ~16% more tokens per line for no accuracy gain in
         A/B, while dropping numbers regressed line-referencing."""
-        from tools.tool_output_limits import get_max_line_length
+        from tools.results import get_max_line_length
         max_line_length = get_max_line_length()
         # A trailing newline terminates the final line — it does not start a new,
         # empty one. Splitting without dropping it rendered a phantom "<N+1>|"
@@ -775,18 +706,15 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return ReadResult(error=(f"Terminal environment unavailable: could not stat {path} "
                                  "(the sandbox may still be starting or was removed). Retry shortly."))
 
-    def _detect_binary(self, path: str, file_size: Optional[int] = None) -> tuple[bool, Optional[bytes]]:
+    def _detect_binary(self, path: str) -> tuple[bool, Optional[bytes]]:
         """``(is_binary, sample_bytes)`` — byte-layer detection when the transport
         allows (base64 sample), else the legacy text heuristic (sample is None)."""
         sample_bytes = self._sample_file_bytes(path)
         if sample_bytes is not None:
             ext_binary = has_binary_extension(path)
-            return ext_binary or self._is_likely_binary_bytes(
-                sample_bytes, allow_truncated_tail=file_size is None or file_size > len(sample_bytes),
-            ), sample_bytes
+            return ext_binary or self._is_likely_binary_bytes(sample_bytes), sample_bytes
         sample_output = _strip_terminal_fence_leaks(self._head(path, 1000).stdout)
-        raw_utf8_status = self._raw_utf8_sample_status(path, file_size=file_size) if "\ufffd" in sample_output[:1000] else None
-        return self._is_likely_binary(path, sample_output, raw_utf8_status=raw_utf8_status), None
+        return self._is_likely_binary(path, sample_output), None
 
     # UTF-16 rescue: trust a BOM first, then zero-byte PARITY (not density, so
     # mixed Latin/CJK still detects): zeros at odd indices → UTF-16 LE, at even
@@ -905,7 +833,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             hint_parts.append(
                 f"Use offset={end_line + 1} to continue reading "
                 f"(showing {offset}-{end_line} of {total_lines} lines)")
-        from tools.tool_output_limits import get_max_line_length
+        from tools.results import get_max_line_length
         max_line_length = get_max_line_length()
         truncated_lines = any(len(line) > max_line_length for line in content.split('\n'))
         return ReadResult(
@@ -934,7 +862,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         if self._is_image(path) or has_binary_extension(path):
             return self._read_file_sequential(path, offset, limit)
 
-        from tools.tool_output_limits import get_max_line_length
+        from tools.results import get_max_line_length
         line_clamp_bytes = 4 * get_max_line_length() + 1
         end_line = offset + limit - 1
         sentinel = _new_sentinel(_READ_SENTINEL_PREFIX)
@@ -981,14 +909,13 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         # text heuristic over a plain sample (one extra round-trip, shells without base64).
         sample_bytes = self._decode_base64_sample(sample_seg) if sample_rc == 0 else None
         if sample_bytes is not None:
-            is_binary = self._is_likely_binary_bytes(sample_bytes, allow_truncated_tail=file_size > len(sample_bytes))
+            is_binary = self._is_likely_binary_bytes(sample_bytes)
         else:
             logger.debug(
                 "read_file: no usable base64 sample for %s (base64 exit %s); "
                 "paying one extra round-trip for the text heuristic", path, sample_rc)
             sample_output = _strip_terminal_fence_leaks(self._head(path, 1000).stdout)
-            raw_utf8_status = self._raw_utf8_sample_status(path, file_size=file_size) if "\ufffd" in sample_output[:1000] else None
-            is_binary = self._is_likely_binary(path, sample_output, raw_utf8_status=raw_utf8_status)
+            is_binary = self._is_likely_binary(path, sample_output)
         if is_binary:
             return self._read_binary_file(path, offset, limit, file_size, sample_bytes)
 
@@ -1006,15 +933,15 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             file_size=file_size, file_ends_with_newline=file_ends_with_newline)
 
     def _native_read_enabled(self) -> bool:
-        """Whether ``read_file`` and ``search_files`` may bypass the shell: only POSIX + ``LocalEnvironment``
-        (file is on this host, path already native; Windows keeps the shell path since
-        file_operations holds Git-Bash-style paths there). ``HERMES_NATIVE_FILE_READ=0``
-        turns the fast path off."""
+        """Whether ``read_file`` and ``search_files`` may bypass the shell: only POSIX + a backend whose
+        files are the host's (``uses_host_filesystem``: the file is on this host, path already native;
+        Windows keeps the shell path since file_operations holds Git-Bash-style paths there).
+        ``HERMES_NATIVE_FILE_READ=0`` turns the fast path off."""
         flag = os.environ.get("HERMES_NATIVE_FILE_READ", "1").strip().lower()
         if flag in ("0", "false", "no", "off"):
             return False
-        # Same "is this env the local host" test the LSP path uses; isinstance is
-        # microseconds and self.env is never rebound, so nothing to memoize.
+        # Same "are these the host's files" test the LSP path uses; an attribute read
+        # and self.env is never rebound, so nothing to memoize.
         return sys.platform != "win32" and self._lsp_local_only()
 
     def _native_path(self, path: str) -> str:
@@ -1049,7 +976,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         if self._is_image(path):
             return self._image_redirect_result(file_size)
 
-        from tools.tool_output_limits import get_max_line_length
+        from tools.results import get_max_line_length
         clamp = 4 * get_max_line_length() + 1
         end_line = offset + limit - 1
 
@@ -1064,7 +991,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             with open(full, "rb") as fh:
                 sample = fh.read(1000)
                 ext_binary = has_binary_extension(path)
-                if ext_binary or self._is_likely_binary_bytes(sample, allow_truncated_tail=file_size > len(sample)):
+                if ext_binary or self._is_likely_binary_bytes(sample):
                     return self._read_binary_file(path, offset, limit, file_size, sample)
                 fh.seek(0)
                 while True:
@@ -1191,7 +1118,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return self._env_unavailable_error(path, status)
         if self._is_image(path):  # never inlined — redirect to the vision tool
             return self._image_redirect_result(file_size)
-        is_binary, sample_bytes = self._detect_binary(path, file_size)
+        is_binary, sample_bytes = self._detect_binary(path)
         if is_binary:
             return self._read_binary_file(path, offset, limit, file_size, sample_bytes)
 
@@ -1201,7 +1128,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         # CHARS than max so the Python clamp in _add_line_numbers would never fire
         # (silent truncation). UTF-8 codepoints are ≤4 bytes, so every over-long
         # line still trips the char clamp, which also drops a boundary-split U+FFFD.
-        from tools.tool_output_limits import get_max_line_length
+        from tools.results import get_max_line_length
         line_clamp_bytes = 4 * get_max_line_length() + 1
         end_line = offset + limit - 1
         read_result = self._exec(
@@ -1263,7 +1190,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                     f"Note: offset {offset} is beyond the end of the file "
                     f"({total_lines} lines total). Retry with offset <= "
                     f"{total_lines}."))
-        from tools.tool_output_limits import get_max_line_length
+        from tools.results import get_max_line_length
         max_line_length = get_max_line_length()
         truncated_lines = any(len(line) > max_line_length for line in read_output.split('\n'))
         return ReadResult(
@@ -1271,37 +1198,22 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             file_size=file_size, truncated=truncated, hint=hint,
             truncated_lines=True if truncated_lines else None)
 
-    # Confusable characters seen in real filenames, collapsed after NFC.
-    _CONFUSABLES = (
-        ("\u202f", " "),  # narrow no-break space (macOS screenshots)
-        ("\u00a0", " "),  # no-break space
-        ("\u2019", "'"),  # right single quotation mark (Finder)
-        ("\u2018", "'"),  # left single quotation mark
-    )
-
     def _unicode_variant_match(self, path: str) -> Optional[str]:
         """On-disk spelling of a file whose name is unicode-equivalent to ``path``
-        (NFC/NFD, confusable spaces/quotes). Returns the entry only when EXACTLY one
+        (``filename_match_key``). Returns the entry only when EXACTLY one
         matches — several candidates = homoglyph collision, guessing would read the
         wrong file."""
         dir_path = os.path.dirname(path) or "."
         filename = os.path.basename(path)
         if not filename:
             return None
-
-        def _canon(name: str) -> str:
-            out = unicodedata.normalize("NFC", name)
-            for src, dst in self._CONFUSABLES:
-                out = out.replace(src, dst)
-            return out
-
-        target = _canon(filename)
-        ls_result = self._exec(f"ls -1 {self._escape_shell_arg(dir_path)} 2>/dev/null")
+        target = filename_match_key(filename)
+        ls_result = self._exec(f"ls -1 -- {self._escape_shell_arg(dir_path)} 2>/dev/null")
         if ls_result.exit_code != 0 or not ls_result.stdout.strip():
             return None
         candidates = [
             entry for entry in _strip_terminal_fence_leaks(ls_result.stdout).splitlines()
-            if entry and entry != filename and _canon(entry) == target]
+            if entry and entry != filename and filename_match_key(entry) == target]
         if len(candidates) == 1:
             return os.path.join(dir_path, candidates[0]) if dir_path != "." or "/" in path else candidates[0]
         return None
@@ -1313,7 +1225,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         basename_no_ext = os.path.splitext(filename)[0].lower()
         ext = os.path.splitext(filename)[1].lower()
         lower_name = filename.lower()
-        ls_result = self._exec(f"ls -1 {self._escape_shell_arg(dir_path)} 2>/dev/null | head -50")
+        ls_result = self._exec(f"ls -1 -- {self._escape_shell_arg(dir_path)} 2>/dev/null | head -50")
         scored: list = []  # (score, filepath) — higher is better
         if ls_result.exit_code == 0 and ls_result.stdout.strip():
             for f in ls_result.stdout.strip().split('\n'):
@@ -1356,12 +1268,18 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return self._env_unavailable_error(path, status)
         if self._is_image(path):
             return ReadResult(is_image=True, is_binary=True, file_size=file_size)
-        is_binary, sample_bytes = self._detect_binary(path, file_size)
+        is_binary, sample_bytes = self._detect_binary(path)
         if is_binary:
             return ReadResult(is_binary=True, file_size=file_size, error=describe_binary_file(sample_bytes, file_size))
-        data, failed = self._read_exact_bytes(path)
+        if file_size > _RAW_READ_MAX_BYTES:
+            return ReadResult(
+                file_size=file_size, _too_large=True,
+                error=(f"File is too large ({file_size:,} bytes, limit is "
+                       f"{_RAW_READ_MAX_BYTES:,}). Read a range with offset/limit instead."))
+        data, failed = self._read_exact_bytes(path, max_bytes=_RAW_READ_MAX_BYTES)
         if data is None:
-            return ReadResult(error=f"Failed to read file: {failed.stdout}")
+            return ReadResult(error=f"Failed to read file: {failed.stdout}",
+                              _too_large=isinstance(failed, _TooLarge))
         # V4A writes this back, so no display cleanup (nothing has emitted the __HERMES_FENCE_ wrapper it
         # targets since d684d7ee7e; it can only eat the file's own escape bytes), and surrogateescape
         # so write_file's encode restores any byte past the sample that UTF-8 cannot decode (#79178).
@@ -1806,8 +1724,9 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         exclusions = self._macos_search_exclusions(path)
         if exclusions and not result.error:
             skipped = ", ".join(item.split("/")[-1] for item in exclusions)
-            result.warning = (
+            protected = (
                 "Skipped macOS protected folders during broad search to avoid "
                 f"an unattended privacy prompt: {skipped}. Search a protected "
                 "folder directly when access is intentional.")
+            result.warning = f"{result.warning} {protected}" if result.warning else protected
         return result

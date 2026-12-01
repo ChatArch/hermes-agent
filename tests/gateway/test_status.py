@@ -742,6 +742,27 @@ class TestPidExistsZombieProbe:
         assert status._pid_exists(os.getpid()) is True
         assert calls == []
 
+    @pytest.mark.platforms("windows")
+    def test_windows_never_touches_psutil_at_all(self, monkeypatch):
+        """#142085: the Windows branch goes straight to the ctypes probe and never calls psutil, so
+        the liveness check carries no psutil dependency on this hot path. (The measured GIL stall is
+        ``Process.status()``, covered in test_process_identity; ``pid_exists`` itself is ~4 us.)"""
+        psutil = pytest.importorskip("psutil")
+        calls = []
+        real_pid_exists = psutil.pid_exists
+
+        def spy(pid):
+            calls.append(pid)
+            return real_pid_exists(pid)
+
+        monkeypatch.setattr(psutil, "pid_exists", spy)
+        # Also assert Process.status was never reached (the zombie probe is POSIX-only anyway).
+        self._spy_status(monkeypatch)
+
+        assert status._pid_exists(os.getpid()) is True
+        assert status._pid_exists(999999) is False
+        assert calls == []
+
     @pytest.mark.platforms("linux")
     def test_posix_still_probes_zombie_status(self, monkeypatch):
         # Control: on POSIX a zombie still answers pid_exists(), so the probe must survive.
@@ -1106,6 +1127,16 @@ class TestScopedLockOwnerLabel:
         assert status.scoped_lock_owner_label(None) is None
         assert status.scoped_lock_owner_label("not-a-dict") is None
 
+    def test_conflict_with_unresolvable_holder_home_reads_foreign(self, tmp_path, monkeypatch):
+        # A home stamp that cannot be resolved proves nothing: foreign, exactly like no stamp.
+        from gateway.status_scoped_locks import scoped_lock_conflict
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        loop = tmp_path / "loop"
+        loop.symlink_to(loop)
+        for home in (str(loop), "/bad\0home"):
+            assert scoped_lock_conflict({"pid": 4242, "hermes_home": home}, "Telegram bot token") == (
+                "Telegram bot token already in use (PID 4242). Stop the other gateway first.", False)
+
 
 class TestTakeoverMarker:
     """Tests for the --replace takeover marker.
@@ -1376,27 +1407,20 @@ class TestPlannedStopMarker:
 class TestReadProcessCmdlinePsFallback:
     """Tests for _read_process_cmdline falling back to ps on non-Linux."""
 
-    @pytest.mark.platforms("posix")
-    def test_ps_fallback_when_proc_and_psutil_unavailable(self, monkeypatch):
-        import psutil
-
-        pid = os.getpid()  # a real process proves the fixture cannot leak host state
+    def test_ps_fallback_when_proc_unavailable(self, monkeypatch):
         monkeypatch.setattr(status.Path, "read_bytes", lambda self: (_ for _ in ()).throw(FileNotFoundError))
+        # psutil sits between /proc and ps; left real, it reads whatever process holds this pid on the
+        # host (CI saw `/usr/sbin/haveged` at 873) and ps is never reached.
+        def _no_such_process(pid):
+            raise ProcessLookupError(pid)
 
-        def denied_process(requested_pid):
-            raise psutil.AccessDenied(requested_pid)
-
-        calls = []
-
-        def fake_ps(args, **kwargs):
-            calls.append(args)
-            return SimpleNamespace(returncode=0, stdout="/usr/libexec/bluetoothuserd\n")
-
-        monkeypatch.setattr(psutil, "Process", denied_process)
-        monkeypatch.setattr(status.subprocess, "run", fake_ps)
-        result = status._read_process_cmdline(pid)
+        monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(Process=_no_such_process))
+        monkeypatch.setattr(
+            status.subprocess, "run",
+            lambda args, **kwargs: SimpleNamespace(returncode=0, stdout="/usr/libexec/bluetoothuserd\n"),
+        )
+        result = status._read_process_cmdline(873)
         assert result == "/usr/libexec/bluetoothuserd"
-        assert calls == [["ps", "-p", str(pid), "-o", "command="]]
 
 
     def test_proc_cmdline_takes_priority_over_ps(self, monkeypatch):
@@ -1456,6 +1480,29 @@ class TestActiveAgentsTurnBoundaryWrite:
         # The state must survive the per-turn write — this is what makes the
         # _persist_active_agents helper safe to call on every turn.
         assert rec["gateway_state"] == "running"
+
+    def test_status_writes_never_restore_a_stale_desired_state(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        state = tmp_path / "gateway_state.json"
+        state.write_text(json.dumps({"gateway_state": "running", "desired_state": "running"}), encoding="utf-8")
+        status.write_runtime_status(gateway_state="running")  # snapshot now holds desired_state=running
+
+        state.write_text(json.dumps({**json.loads(state.read_text(encoding="utf-8")), "desired_state": "stopped"}),
+                         encoding="utf-8")  # an operator stop, written out of process
+        status.write_runtime_status(gateway_state="stopped")
+
+        assert status.read_runtime_status()["desired_state"] == "stopped"
+
+    def test_status_writes_never_add_back_a_desired_state_the_file_no_longer_has(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        state = tmp_path / "gateway_state.json"
+        state.write_text(json.dumps({"gateway_state": "running", "desired_state": "running"}), encoding="utf-8")
+        status.write_runtime_status(gateway_state="running")
+        state.write_text(json.dumps({"gateway_state": "running"}), encoding="utf-8")
+
+        status.write_runtime_status(gateway_state="stopped")
+
+        assert "desired_state" not in status.read_runtime_status()
 
 
 class TestGatewayBusyDerivation:

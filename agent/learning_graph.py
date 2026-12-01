@@ -17,12 +17,9 @@ from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Optional
 
+from agent.skill_utils import EXCLUDED_SKILL_DIRS
 from hermes_constants import get_hermes_home
-from hermes_cli.diagnostic_logging import PrivateDiagnosticLogger
 
-_failure_logger = PrivateDiagnosticLogger(__name__)
-
-_SKIP_PARTS = {".archive", ".hub", ".locks", "node_modules", ".git"}
 _USAGE_TS_KEYS = ("last_activity_at", "last_used_at", "last_viewed_at", "last_patched_at", "created_at")
 
 
@@ -91,12 +88,11 @@ def build_skill_nodes(skill_roots: list[tuple[str, Path]]) -> dict[str, SkillNod
     # name still classifies as its own source.
     try:
         from agent.skill_utils import is_external_skill_path
-    except Exception as exc:
-        _failure_logger.warning("Skill origin metadata unavailable; retaining root classification", exc_info=exc)
+    except Exception:
         is_external_skill_path = None  # type: ignore[assignment]
     for source, root in skill_roots:
         for skill_md in root.rglob("SKILL.md") if root.exists() else ():
-            if _SKIP_PARTS.intersection(skill_md.parts):
+            if EXCLUDED_SKILL_DIRS.intersection(skill_md.relative_to(root).parts):
                 continue
             try:
                 text = skill_md.read_text(encoding="utf-8-sig")[:4000]
@@ -222,7 +218,8 @@ def _has_learning_signal(node: SkillNode) -> bool:
 def build_learning_graph() -> dict[str, Any]:
     """Full payload for the desktop learning panel: non-base skills with real
     learning signal (agent-created or used) plus memory chunks as graph nodes."""
-    roots = [("base", Path(__file__).resolve().parent.parent / "skills"), ("profile", get_hermes_home() / "skills")]
+    from hermes_cli._startup_fast import project_root_str
+    roots = [("base", Path(project_root_str()) / "skills"), ("profile", get_hermes_home() / "skills")]
     learned_skills = {
         name: node for name, node in build_skill_nodes(roots).items()
         if node.source != "base" and _has_learning_signal(node)

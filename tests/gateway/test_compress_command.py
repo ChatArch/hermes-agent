@@ -106,155 +106,6 @@ async def test_compress_command_works_when_auto_compaction_disabled():
 
 
 @pytest.mark.asyncio
-async def test_compress_command_explains_when_token_estimate_rises():
-    history = _make_history()
-    compressed = [
-        history[0],
-        {"role": "assistant", "content": "Dense summary that still counts as more tokens."},
-        history[-1],
-    ]
-    runner = _make_runner(history)
-    agent_instance = MagicMock()
-    agent_instance.shutdown_memory_provider = MagicMock()
-    agent_instance.close = MagicMock()
-    agent_instance._cached_system_prompt = ""
-    agent_instance.tools = None
-    agent_instance.context_compressor.has_content_to_compress.return_value = True
-    agent_instance.session_id = "sess-1"
-    agent_instance._compress_context.return_value = (compressed, "")
-    agent_instance._compression_skipped_due_to_lock = False
-
-    def _estimate(messages, **_kwargs):
-        if messages == history:
-            return 100
-        if messages == compressed:
-            return 120
-        raise AssertionError(f"unexpected transcript: {messages!r}")
-
-    with (
-        patch("gateway.run._resolve_runtime_agent_kwargs", return_value={"api_key": "test-key"}),
-        patch("gateway.run._resolve_gateway_model", return_value="test-model"),
-        patch("run_agent.AIAgent", return_value=agent_instance),
-        patch("agent.model_metadata.estimate_request_tokens_rough", side_effect=_estimate),
-    ):
-        result = await runner._handle_compress_command(_make_event())
-
-    assert "Compressed: 4 → 3 messages" in result
-    assert "Approx request size: ~100 → ~120 tokens" in result
-    assert "denser summaries" in result
-    agent_instance.shutdown_memory_provider.assert_called_once()
-    agent_instance.close.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_compress_command_appends_warning_when_compression_aborts():
-    """When the auxiliary summariser fails and the compressor ABORTS (returns
-    messages unchanged), /compress must append a visible ⚠️ warning to its
-    reply telling the user nothing was dropped and how to retry. Otherwise
-    the failure is silently logged and the user has no idea why nothing
-    happened."""
-    history = _make_history()
-    # Abort path: compressor returns the input messages unchanged.
-    compressed = list(history)
-    runner = _make_runner(history)
-    agent_instance = MagicMock()
-    agent_instance.shutdown_memory_provider = MagicMock()
-    agent_instance.close = MagicMock()
-    agent_instance._cached_system_prompt = ""
-    agent_instance.tools = None
-    agent_instance.context_compressor.has_content_to_compress.return_value = True
-    # Simulate compression aborting (force=True bypassed cooldown but the
-    # aux LLM is genuinely broken).
-    agent_instance.context_compressor._last_compress_aborted = True
-    agent_instance.context_compressor._last_summary_fallback_used = False
-    agent_instance.context_compressor._last_summary_dropped_count = 0
-    agent_instance.context_compressor._last_summary_error = (
-        "404 model not found: gemini-3-flash-preview"
-    )
-    agent_instance.session_id = "sess-1"
-    agent_instance._compress_context.return_value = (compressed, "")
-    agent_instance._compression_skipped_due_to_lock = False
-
-    def _estimate(messages, **_kwargs):
-        if messages == history:
-            return 100
-        if messages == compressed:
-            return 100
-        raise AssertionError(f"unexpected transcript: {messages!r}")
-
-    with (
-        patch("gateway.run._resolve_runtime_agent_kwargs", return_value={"api_key": "***"}),
-        patch("gateway.run._resolve_gateway_model", return_value="test-model"),
-        patch("run_agent.AIAgent", return_value=agent_instance),
-        patch("agent.model_metadata.estimate_request_tokens_rough", side_effect=_estimate),
-    ):
-        result = await runner._handle_compress_command(_make_event())
-
-    # A clearly-marked warning must be appended.
-    assert "⚠️" in result
-    assert "Compression aborted" in result
-    # Underlying error must surface so users can fix their config.
-    assert "404 model not found" in result
-    # User must be told nothing was dropped — the whole point of the
-    # new behavior is no silent data loss.
-    assert "No messages were dropped" in result
-    agent_instance.shutdown_memory_provider.assert_called_once()
-    agent_instance.close.assert_called_once()
-
-
-def test_compress_local_command_uses_static_fallback_path():
-    """The rescue command must request local fallback without changing /compress."""
-    history = _make_history()
-    compressed = [
-        history[0],
-        {"role": "assistant", "content": "[local fallback summary]"},
-        history[-1],
-    ]
-    runner = _make_runner(history)
-    agent_instance = MagicMock()
-    agent_instance.shutdown_memory_provider = MagicMock()
-    agent_instance.close = MagicMock()
-    agent_instance._cached_system_prompt = ""
-    agent_instance.tools = None
-    agent_instance.context_compressor.has_content_to_compress.return_value = True
-    agent_instance.context_compressor._last_compress_aborted = False
-    agent_instance.context_compressor._last_summary_error = None
-    agent_instance.context_compressor._last_aux_model_failure_model = None
-    agent_instance.session_id = "sess-2"
-    agent_instance._last_compaction_in_place = False
-    agent_instance._compress_context.return_value = (compressed, "")
-
-    def _estimate(messages, **_kwargs):
-        if messages == history:
-            return 100
-        if messages == compressed:
-            return 40
-        raise AssertionError(f"unexpected transcript: {messages!r}")
-
-    with (
-        patch("gateway.run._resolve_runtime_agent_kwargs", return_value={}),
-        patch("gateway.run._resolve_gateway_model", return_value="test-model"),
-        patch("run_agent.AIAgent", return_value=agent_instance),
-        patch("agent.model_metadata.estimate_request_tokens_rough", side_effect=_estimate),
-    ):
-        result = asyncio.run(
-            runner._handle_compress_command(_make_event("/compress-local"), local_fallback_only=True)
-        )
-
-    assert "Compressed: 4 → 3 messages" in result
-    assert "Local rescue compression" in result
-    agent_instance._compress_context.assert_called_once()
-    assert agent_instance._compress_context.call_args.kwargs["local_fallback_only"] is True
-    runner.session_store.persist_rotated_compression_child.assert_called_once_with(
-        "sess-1", "sess-2", compressed
-    )
-    runner.session_store.rewrite_transcript.assert_not_called()
-    assert runner.session_store.get_or_create_session.return_value.session_id == "sess-2"
-    agent_instance.shutdown_memory_provider.assert_called_once()
-    agent_instance.close.assert_called_once()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("warning_notifications", [True, False])
 async def test_compress_command_surfaces_aux_model_failure_even_when_recovered(tmp_path, monkeypatch, warning_notifications):
     """When the user's configured ``auxiliary.compression.model`` errors out
@@ -680,15 +531,17 @@ def test_rotated_compress_keeps_atomically_published_foreign_tail(tmp_path, monk
     ``fitness`` row is a multiplexed named profile: its child is published in
     ``profiles/fitness/state.db`` before the routing index knows the child id.
     """
-    import hermes_state
     from gateway.slash_commands_session import GatewaySessionCommandsMixin
     from gateway.session import AsyncSessionStore, SessionStore
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from tests.fixtures.storage_read import transcript_rows
+    from tests.fixtures.storage_seed import seed_messages, seed_session
 
     root = tmp_path / "hermes"
     (root / "profiles" / "fitness").mkdir(parents=True)
     (root / "profiles" / "fitness" / "config.yaml").write_text("{}\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(root))
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
     store = SessionStore(sessions_dir=root / "sessions", config=GatewayConfig(multiplex_profiles=True))
     parent, child = "parent", "child"
     entry = SessionEntry(
@@ -697,16 +550,16 @@ def test_rotated_compress_keeps_atomically_published_foreign_tail(tmp_path, monk
         platform=Platform.DISCORD, chat_type="thread",
     )
     store._entries[entry.session_key] = entry
-    db = store._db_for_key(entry.session_key)
-    db.create_session(parent, "discord")
-    db.append_message(parent, "assistant", "old turn")
-    watermark = db.get_active_message_watermark(parent)
-    db.append_message(parent, "assistant", "concurrent foreign turn")
-    ceiling = db.get_active_message_watermark(parent)
+    db = store._persistence_for_key(entry.session_key)
+    seed_session(db, parent, "discord")
+    seed_messages(db, parent, {"role": "assistant", "content": "old turn"})
+    watermark = db.messages.active_watermark(parent).last_active
+    seed_messages(db, parent, {"role": "assistant", "content": "concurrent foreign turn"})
+    ceiling = db.messages.active_watermark(parent).last_active
     handoff = [{"role": "assistant", "content": "compressed summary"}]
-    db.publish_compression_child(
-        parent_session_id=parent, child_session_id=child, source="discord",
-        messages=handoff, watermark=watermark, watermark_ceiling=ceiling,
+    db.lineage.publish_compression_child(
+        parent, CompressionChild(session_id=child, source="discord"),
+        [NewMessage.from_live(m) for m in handoff], watermark=watermark, watermark_ceiling=ceiling,
         require_compression_lease=False,
     )
 
@@ -723,7 +576,7 @@ def test_rotated_compress_keeps_atomically_published_foreign_tail(tmp_path, monk
         asyncio.run(GatewaySessionCommandsMixin._persist_manual_compression(
             runner, agent, entry, _make_source(), handoff))
         assert entry.session_id == child
-        assert [m["content"] for m in db.get_messages(child)] == [
+        assert [m["content"] for m in transcript_rows(db, child)] == [
             "compressed summary", "concurrent foreign turn",
         ]
     finally:

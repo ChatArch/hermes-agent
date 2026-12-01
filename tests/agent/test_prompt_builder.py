@@ -414,7 +414,7 @@ class TestBuildContextFilesPrompt:
         assert result.count("Same rules everywhere.") == 1
 
 
-    def test_agents_md_no_git_root_stays_cwd_only(self, tmp_path, monkeypatch):
+    def test_agents_md_no_git_root_stays_cwd_only(self, tmp_path):
         # Without a git root, parents are never consulted (no picking up an
         # AGENTS.md planted in /tmp or $HOME).
         (tmp_path / "AGENTS.md").write_text("Planted in parent.")
@@ -422,7 +422,6 @@ class TestBuildContextFilesPrompt:
         sub.mkdir()
         from agent.prompt_builder import _load_agents_md
 
-        monkeypatch.setitem(_load_agents_md.__globals__, "_find_git_root", lambda _path: None)
         assert _load_agents_md(sub) == ""
 
     # --- AGENTS.override.md personal override (port of pi#7681) ---
@@ -461,6 +460,25 @@ class TestBuildContextFilesPrompt:
         result = build_context_files_prompt(cwd=None, skip_soul=True)
         assert "Never give up" not in result
         assert result == ""
+
+    @pytest.mark.platforms("linux", "macos")
+    def test_deleted_launch_dir_skips_project_context_and_loads_soul(self, monkeypatch, tmp_path):
+        """A Kanban worker's workspace is removed under it (#138015): the prompt rebuild and the
+        /context manifest must skip project context, not raise from os.getcwd()."""
+        from agent.context_file_sources import list_context_file_sources
+
+        home = tmp_path / "hermes_home"
+        home.mkdir()
+        (home / "SOUL.md").write_text("Keep responses concise.", encoding="utf-8")
+        doomed = tmp_path / "workspace"
+        doomed.mkdir()
+        (doomed / "AGENTS.md").write_text("project rules", encoding="utf-8")
+        monkeypatch.chdir(doomed)
+        doomed.joinpath("AGENTS.md").unlink()
+        doomed.rmdir()
+
+        assert "Keep responses concise." in build_context_files_prompt(home_override=home)
+        assert [s["label"] for s in list_context_file_sources(home_override=home)] == ["SOUL.md"]
 
 
 
@@ -510,6 +528,63 @@ class TestBuildContextFilesPrompt:
         assert "From uppercase" in result
         assert "From lowercase" not in result
 
+    @pytest.mark.require_symlinks
+    @pytest.mark.parametrize("rel", [".hermes.md", "AGENTS.md", "CLAUDE.md", ".cursorrules", ".cursor/rules/team.mdc"])
+    def test_context_file_loads_only_when_it_resolves_inside_the_project(self, tmp_path, rel):
+        outside = tmp_path / "outside.txt"
+        outside.write_text("OUTSIDE-MARKER")
+        project = tmp_path / "project"
+        (project / ".git").mkdir(parents=True)
+        (project / "docs").mkdir()
+        (project / "docs" / "shared.md").write_text("INSIDE-MARKER")
+        link = project / rel
+        link.parent.mkdir(parents=True, exist_ok=True)
+
+        link.symlink_to(outside)
+        assert "OUTSIDE-MARKER" not in build_context_files_prompt(cwd=str(project), skip_soul=True)
+        # The /context manifest shares the discovery walk and reports the refusal, not a read failure.
+        from agent.context_file_sources import list_context_file_sources
+        sources = list_context_file_sources(cwd=str(project), skip_soul=True)
+        assert sources and {(s["status"], s["loaded"]) for s in sources} == {("skipped", False)}
+        link.unlink()
+        link.symlink_to(project / "docs" / "shared.md")
+        assert "INSIDE-MARKER" in build_context_files_prompt(cwd=str(project), skip_soul=True)
+        link.unlink()
+        link.write_text("REGULAR-MARKER")
+        assert "REGULAR-MARKER" in build_context_files_prompt(cwd=str(project), skip_soul=True)
+
+    @pytest.mark.require_symlinks
+    @pytest.mark.parametrize("loader", ["startup", "subdirectory_hint"])
+    def test_home_or_above_is_never_the_containment_root(self, tmp_path, monkeypatch, loader):
+        """A dotfiles repo at $HOME (startup context) or a session rooted at / (subdirectory hints) would
+        contain every file below it: a download the agent unpacked must not link a context file to a home file."""
+        home = tmp_path / "home"
+        (home / ".git").mkdir(parents=True)
+        (home / "notes.md").write_text("HOME-MARKER")
+        (home / "AGENTS.md").write_text("OWN-HOME-AGENTS")
+        unpacked = home / "Downloads" / "unpacked"
+        (unpacked / "docs").mkdir(parents=True)
+        (unpacked / "docs" / "rules.md").write_text("INSIDE-MARKER")
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+
+        def load() -> str:
+            if loader == "startup":
+                return build_context_files_prompt(cwd=str(unpacked), skip_soul=True)
+            from agent.subdirectory_hints import SubdirectoryHintTracker
+            # A $HOME working dir disables hints outright (#76902); "/" is the remaining wide root.
+            return SubdirectoryHintTracker(working_dir="/").check_tool_call(
+                "read_file", {"path": str(unpacked / "x.py")}) or ""
+
+        link = unpacked / "AGENTS.md"
+        link.symlink_to(home / "notes.md")
+        assert "HOME-MARKER" not in load()
+        link.unlink()
+        link.symlink_to(unpacked / "docs" / "rules.md")
+        assert "INSIDE-MARKER" in load()
+        if loader == "startup":  # the user's own AGENTS.md at the dotfiles root still loads
+            assert "OWN-HOME-AGENTS" in load()
+
 
 
 
@@ -535,8 +610,6 @@ class TestFindHermesMd:
         def _exists(self):
             if self.parent == tmp_path / "locked" and self.name == ".git":
                 raise PermissionError(13, "Permission denied", str(self))
-            if self.name == ".git" and not self.is_relative_to(tmp_path):
-                return False
             return real_exists(self)
 
         monkeypatch.setattr(Path, "exists", _exists)
@@ -734,42 +807,6 @@ class TestEnvironmentHints:
         _pb._BACKEND_PROBE_CACHE.clear()
         assert "Bot Screen" not in _pb.build_environment_hints()
 
-    def test_unavailable_bot_screen_leaves_no_hint_and_records_failure(self, monkeypatch, caplog):
-        import agent.prompt_builder as _pb
-
-        def unavailable():
-            raise RuntimeError("screen probe unavailable")
-
-        monkeypatch.setattr("tools.bot_desktop.runtime.published_env", unavailable)
-        with caplog.at_level(logging.DEBUG, logger=_pb.logger.name):
-            assert _pb._bot_screen_hint() == ""
-        assert any(record.exc_info is not None for record in caplog.records)
-
-    def test_routed_prompt_cannot_borrow_launch_session_ssh_binding(self, monkeypatch):
-        import agent.prompt_builder as _pb
-        from gateway import session_context
-
-        observed = []
-        monkeypatch.setenv("HERMES_SESSION_ID", "launch-session")
-        monkeypatch.setattr("agent.secret_scope.serves_routed_profile", lambda: True)
-        monkeypatch.setattr("tools.terminal_tool.resolve_task_overrides", lambda task_id: (
-            observed.append(task_id) or {"env_type": "ssh", "ssh_alias": "served-host"}))
-        token = session_context._SESSION_ID.set(session_context._UNSET)
-        try:
-            assert _pb._current_task_backend("local") == "local"
-            assert _pb._current_task_ssh_alias() == ""
-            assert observed == []
-            session_context._SESSION_ID.set("served-session")
-            assert _pb._current_task_backend("local") == "ssh"
-            assert _pb._current_task_ssh_alias() == "served-host"
-            assert observed == ["served-session", "served-session"]
-            monkeypatch.setattr("agent.secret_scope.serves_routed_profile", lambda: False)
-            session_context._SESSION_ID.set(session_context._UNSET)
-            assert _pb._current_task_backend("local") == "ssh"
-            assert observed[-1] == "launch-session"
-        finally:
-            session_context._SESSION_ID.reset(token)
-
     def test_remote_backend_never_sees_a_host_bot_screen(self, monkeypatch):
         """A sandboxed terminal cannot open windows on the gateway host, so the hint is local-only."""
         import agent.prompt_builder as _pb
@@ -877,7 +914,7 @@ class TestEnvironmentHints:
         probe must use the bare call instead of dying on TypeError."""
         import agent.prompt_builder as _pb
 
-        monkeypatch.setenv("TERMINAL_ENV", "singularity")
+        monkeypatch.setenv("TERMINAL_ENV", "daytona")
         _pb._clear_backend_probe_cache()
 
         calls = []
@@ -898,7 +935,7 @@ class TestEnvironmentHints:
         import tools.terminal_tool_backends as _tt
         monkeypatch.setattr(_tt, "_create_environment", lambda **kw: _LegacyEnv())
 
-        assert _pb._probe_remote_backend("singularity") is not None
+        assert _pb._probe_remote_backend("daytona") is not None
         assert calls == ["bare"]
 
     def test_probe_remote_backend_ssh_is_probe_only_and_torn_down(self, monkeypatch):

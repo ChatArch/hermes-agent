@@ -15,8 +15,6 @@ test('desktop stamp uses the admitted checkout rather than the dispatch SHA', ()
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   try {
     fs.mkdirSync(scripts, { recursive: true })
-    fs.copyFileSync(path.join(root, 'package.json'), path.join(repo, 'package.json'))
-    fs.copyFileSync(path.join(root, 'apps/desktop/package.json'), path.join(repo, 'apps/desktop/package.json'))
     for (const name of ['write-build-stamp.mjs', 'utils.mjs', 'bundle-env.mjs']) fs.copyFileSync(path.join(root, 'apps/desktop/scripts', name), path.join(scripts, name))
     fs.copyFileSync(path.join(root, 'apps/desktop/product-identity.cjs'), path.join(repo, 'apps/desktop/product-identity.cjs'))
     fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true })
@@ -70,6 +68,19 @@ test('desktop stamp uses the admitted checkout rather than the dispatch SHA', ()
       assert.notEqual(run(override).status, 0)
       assert.deepEqual(fs.readFileSync(out), before)
     }
+    // A commit build on the release pipeline carries its claim tag and stays a commit build.
+    const claim = 'commit.20261026T180000Z-v0.28.0'
+    const claimed = run({ HERMES_PAYLOAD_TAG: claim, HERMES_PAYLOAD_VERSION: '0.28.0+commit.20261026T180000Z' })
+    assert.equal(claimed.status, 0, claimed.stderr)
+    const claimStamp = JSON.parse(fs.readFileSync(out, 'utf8'))
+    assert.equal(claimStamp.tag, claim)
+    assert.equal(claimStamp.source, 'commit-build')
+    assert.equal(claimStamp.commit, feature)
+    assert.equal(claimStamp.updateMechanism, 'external')
+    // A commit claim never stamps without the commit identity: it would read as a release.
+    const kept = fs.readFileSync(out)
+    assert.notEqual(run({ HERMES_BUILD_COMMIT: '', HERMES_PAYLOAD_TAG: claim, GITHUB_SHA: feature }).status, 0)
+    assert.deepEqual(fs.readFileSync(out), kept)
     assert.equal(run({ HERMES_BUILD_COMMIT: '', HERMES_PAYLOAD_TAG: 'v1.2.3', GITHUB_SHA: feature }).status, 0)
     assert.equal(JSON.parse(fs.readFileSync(out, 'utf8')).tag, 'v1.2.3')
     assert.deepEqual(JSON.parse(fs.readFileSync(out, 'utf8')).runtime, runtime)

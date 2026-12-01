@@ -3,7 +3,7 @@
 Ported from openclaw/openclaw#72038.  When a streamed preview has been
 visible long enough that the platform's edit timestamp would be
 noticeably stale by completion time, the stream consumer delivers the
-final reply as a brand-new message and best-effort cleans up the old
+final reply as a brand-new message and best-effort deletes the old
 preview.  This makes Telegram's visible timestamp reflect completion
 time instead of first-token time.
 """
@@ -77,119 +77,6 @@ class TestFreshFinalForLongLivedPreviews:
         adapter.edit_message.assert_not_called()
         # No delete attempt — just the fresh send.
         assert consumer._message_id == "fresh_final"
-
-    @pytest.mark.asyncio
-    async def test_adapter_can_replace_preview_instead_of_deleting_it(self):
-        """Feishu-style UX: send the final answer last, then mark preview withdrawn."""
-        adapter = _make_adapter()
-        adapter.prefers_fresh_final_streaming.return_value = True
-        adapter.fresh_final_preview_replacement_text.return_value = "撤回"
-        adapter.send.side_effect = [
-            SimpleNamespace(success=True, message_id="initial_preview"),
-            SimpleNamespace(success=True, message_id="fresh_final"),
-        ]
-        consumer = GatewayStreamConsumer(
-            adapter=adapter,
-            chat_id="chat",
-            config=StreamConsumerConfig(fresh_final_after_seconds=0.0),
-        )
-        await consumer._send_or_edit("⏳ Working")
-        await consumer._send_or_edit("final summary", finalize=True)
-
-        assert [c.kwargs.get("content") for c in adapter.send.call_args_list] == [
-            "⏳ Working",
-            "final summary",
-        ]
-        adapter.edit_message.assert_awaited_once_with(
-            chat_id="chat",
-            message_id="initial_preview",
-            content="撤回",
-            finalize=False,
-        )
-        adapter.delete_message.assert_not_called()
-        assert consumer._message_id == "fresh_final"
-        assert consumer._final_response_sent is True
-
-    @pytest.mark.asyncio
-    async def test_adapter_fresh_final_runs_when_final_text_matches_preview(self):
-        """Fresh-final must not be bypassed by the identical-text fast path."""
-        adapter = _make_adapter()
-        adapter.prefers_fresh_final_streaming.return_value = True
-        adapter.fresh_final_preview_replacement_text.return_value = "撤回"
-        adapter.send.side_effect = [
-            SimpleNamespace(success=True, message_id="initial_preview"),
-            SimpleNamespace(success=True, message_id="fresh_final"),
-        ]
-        consumer = GatewayStreamConsumer(
-            adapter=adapter,
-            chat_id="chat",
-            config=StreamConsumerConfig(cursor="", fresh_final_after_seconds=0.0),
-        )
-        await consumer._send_or_edit("final summary")
-        await consumer._send_or_edit("final summary", finalize=True)
-
-        assert adapter.send.call_count == 2
-        adapter.edit_message.assert_awaited_once_with(
-            chat_id="chat",
-            message_id="initial_preview",
-            content="撤回",
-            finalize=False,
-        )
-        assert consumer._message_id == "fresh_final"
-        assert consumer._final_response_sent is True
-
-    @pytest.mark.asyncio
-    async def test_fresh_final_fallback_to_edit_on_send_failure(self):
-        """If the fresh send fails, fall back to the normal edit path."""
-        adapter = _make_adapter()
-        adapter.send.side_effect = [
-            SimpleNamespace(success=True, message_id="initial_preview"),
-            SimpleNamespace(success=False, error="network"),
-        ]
-        consumer = GatewayStreamConsumer(
-            adapter=adapter,
-            chat_id="chat",
-            config=StreamConsumerConfig(fresh_final_after_seconds=60.0),
-        )
-        await consumer._send_or_edit("hello")
-        consumer._message_created_ts = 0.0
-        ok = await consumer._send_or_edit("hello world", finalize=True)
-        # Fresh send was attempted and failed → edit happened instead.
-        assert adapter.send.call_count == 2
-        adapter.edit_message.assert_called_once()
-        assert ok is True
-
-    @pytest.mark.asyncio
-    async def test_only_finalize_triggers_fresh_final(self):
-        """Intermediate edits (``finalize=False``) never switch to fresh send."""
-        adapter = _make_adapter()
-        consumer = GatewayStreamConsumer(
-            adapter=adapter,
-            chat_id="chat",
-            config=StreamConsumerConfig(fresh_final_after_seconds=60.0),
-        )
-        await consumer._send_or_edit("hello")
-        consumer._message_created_ts = 0.0  # stale
-        await consumer._send_or_edit("hello partial")  # no finalize
-        assert adapter.send.call_count == 1
-        adapter.edit_message.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_no_edit_sentinel_is_not_affected(self):
-        """Platforms with the ``__no_edit__`` sentinel never go fresh-final."""
-        adapter = _make_adapter()
-        adapter.send.return_value = SimpleNamespace(success=True, message_id=None)
-        consumer = GatewayStreamConsumer(
-            adapter=adapter,
-            chat_id="chat",
-            config=StreamConsumerConfig(fresh_final_after_seconds=60.0),
-        )
-        await consumer._send_or_edit("hello")
-        assert consumer._message_id == "__no_edit__"
-        assert consumer._message_created_ts is None
-        # Even with finalize=True, no fresh send — the sentinel gates it.
-        assert consumer._should_send_fresh_final() is False
-
 
 class TestSegmentBreakDoesNotMarkFinalSent:
     """Regression for #29346 — silent response loss after tool calls.

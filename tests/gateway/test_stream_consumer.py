@@ -52,13 +52,6 @@ class TestCleanForDisplay:
         )
         assert "`MEDIA:/path/file.png`" in result
 
-    def test_typed_resource_uri_is_stripped(self):
-        text = "Result\nMEDIA:ssh://build.example/srv/output/Caddyfile"
-
-        result = GatewayStreamConsumer._clean_for_display(text)
-
-        assert result == "Result"
-
     def test_audio_as_voice_stripped(self):
         """[[audio_as_voice]] directive is removed."""
         text = "[[audio_as_voice]]\nMEDIA:/tmp/voice.ogg"
@@ -135,9 +128,7 @@ class TestEditMessageFinalizeSignature:
             ("plugins.platforms.slack.adapter", "SlackAdapter"),
             ("plugins.platforms.matrix.adapter", "MatrixAdapter"),
             ("plugins.platforms.mattermost.adapter", "MattermostAdapter"),
-            ("plugins.platforms.feishu.adapter", "FeishuAdapter"),
             ("plugins.platforms.whatsapp.adapter", "WhatsAppAdapter"),
-            ("plugins.platforms.dingtalk.adapter", "DingTalkAdapter"),
         ],
     )
     def test_edit_message_accepts_finalize(self, module_path, class_name):
@@ -621,7 +612,7 @@ class TestFinalResponseDeliveryGuard:
         """A failed first send disables edits: a preview sent after it could never be updated and
         would stay on screen truncated next to the final. Only the complete reply reaches the chat."""
         delivered = []
-        results = iter([SimpleNamespace(success=False, error="timeout")])
+        results = iter([SimpleNamespace(success=False, error="timeout", retryable=True)])
 
         async def send(**kw):
             result = next(results, None) or SimpleNamespace(success=True, message_id=f"m{len(delivered) + 1}")

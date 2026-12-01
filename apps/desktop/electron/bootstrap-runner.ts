@@ -42,7 +42,6 @@ import path from 'node:path'
 import { stripAnsi } from '../../shared/src/ansi'
 
 import { pathEnvKey, storeFirstPath } from './backend-env'
-import { assertInstallOrigin, installRepository } from './install-source'
 import { hiddenWindowsChildOptions } from './windows-child-options'
 
 const IS_WINDOWS = process.platform === 'win32'
@@ -65,9 +64,9 @@ type ResolveHeadFn = (activeRoot: string | null | undefined) => string | null
  */
 function resolveCheckoutHead(
   activeRoot: string | null | undefined,
-  opts: { execGit?: ExecGitFn; gitBinary?: string } = {}
+  opts: { execGit?: ExecGitFn; gitBinary?: string | null } = {}
 ): string | null {
-  if (!activeRoot) {
+  if (!activeRoot || opts.gitBinary === null) {
     return null
   }
 
@@ -225,13 +224,12 @@ function cachedScriptPath(hermesHome, cacheKey) {
   return path.join(bootstrapCacheDir(hermesHome), `install-${cacheKey}.${process.platform === 'win32' ? 'ps1' : 'sh'}`)
 }
 
-function downloadInstallScript(ref, destPath, repository = 'NousResearch/hermes-agent') {
-  // Fetch from GitHub raw at the install ref. Normal production builds pass a
-  // pinned SHA (immutable). Existing and non-git fallback builds use their branch
-  // ref so local builds can still bootstrap without pretending the all-zero
-  // placeholder is a real GitHub commit.
+function downloadInstallScript(ref, destPath) {
+  // Fetch from GitHub raw at the install ref: the packaged SHA for a fresh
+  // install, the branch for an existing checkout or a non-git fallback stamp
+  // (never the all-zero placeholder, which is not a real GitHub commit).
   const scriptName = installScriptName()
-  const url = `https://raw.githubusercontent.com/${repository}/${ref}/scripts/${scriptName}`
+  const url = `https://raw.githubusercontent.com/NousResearch/hermes-agent/${ref}/scripts/${scriptName}`
 
   return new Promise((resolve, reject) => {
     fs.mkdirSync(path.dirname(destPath), { recursive: true })
@@ -343,9 +341,7 @@ async function resolveInstallScript({
     )
   }
 
-  const repository = installRepository(installStamp)
-  const cacheKey = installStamp?.repository ? `${repository.replace('/', '_')}-${installRef.cacheKey}` : installRef.cacheKey
-  const cached = cachedScriptPath(hermesHome, cacheKey)
+  const cached = cachedScriptPath(hermesHome, installRef.cacheKey)
   const resolvedCommit = installRef.pinned ? installRef.ref : null
 
   // The cache is only this run's -File target, never a source of truth.
@@ -358,7 +354,7 @@ async function resolveInstallScript({
       (installRef.pinned ? '' : ' (unpinned branch)')
   })
 
-  await _download(installRef.ref, cached, repository)
+  await _download(installRef.ref, cached)
   emit({ type: 'log', line: `[bootstrap] saved to ${cached}` })
 
   return { path: cached, source: 'download', commit: resolvedCommit, kind: installScriptKind() }
@@ -651,10 +647,6 @@ function spawnBash(scriptPath, args, { emit, stageName, abortSignal, hermesHome 
 function buildPinArgs(installStamp, { pinCommit = true } = {}) {
   const args = []
 
-  if (installStamp?.repository) {
-    args.push('-Repository', installRepository(installStamp))
-  }
-
   if (pinCommit && installStamp && isPinnedCommit(installStamp.commit)) {
     args.push('-Commit', installStamp.commit)
   }
@@ -668,10 +660,6 @@ function buildPinArgs(installStamp, { pinCommit = true } = {}) {
 
 function buildPosixPinArgs({ installStamp, activeRoot, hermesHome, pinCommit = true }) {
   const args = ['--dir', activeRoot, '--hermes-home', hermesHome]
-
-  if (installStamp?.repository) {
-    args.push('--repository', installRepository(installStamp))
-  }
 
   if (installStamp && installStamp.branch) {
     args.push('--branch', installStamp.branch)
@@ -937,18 +925,9 @@ async function runBootstrap(opts) {
     }
 
     // 1. Resolve the platform installer.
-    if (installStamp?.repository && existingCheckout) {
-      const origin = execFileSync('git', ['remote', 'get-url', 'origin'], {
-        cwd: activeRoot,
-        encoding: 'utf8',
-        ...hiddenWindowsChildOptions()
-      })
-
-      assertInstallOrigin(installRepository(installStamp), origin)
-    }
-
     const scriptInfo = await resolveInstallScript({ installStamp, sourceRepoRoot, hermesHome, emit, pinCommit })
     abortSignal?.throwIfAborted()
+
     const installerKind = scriptInfo.kind || 'powershell'
 
     // 2. Fetch manifest

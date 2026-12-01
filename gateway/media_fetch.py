@@ -5,7 +5,7 @@ is ssh / daytona / vercel (any backend that reports its ``_remote_home``), the a
 on another filesystem, so the tag was silently dropped. This module pulls the file through the
 active environment's ``fetch_file`` into the document cache (already an allowlisted delivery root)
 and hands back the host copy. Backends without a known remote home (docker outside its mounts,
-modal, singularity) still get the conservative any-component denylist, so a ``/root/...`` artifact
+modal, plugin sandboxes) still get the conservative any-component denylist, so a ``/root/...`` artifact
 there is not fetched — set ``_remote_home`` on the environment to opt in.
 
 The remote path is screened against the same denylist as local deliveries BEFORE any bytes move,
@@ -25,13 +25,14 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
+from agent.file_safety import is_project_env_basename
 from gateway.platforms.base import (
     _MEDIA_DELIVERY_DENIED_HOME_SUBPATHS, _MEDIA_DELIVERY_DENIED_PREFIXES, _ROOT_CREDENTIAL_PATHS)
 
 logger = logging.getLogger(__name__)
 
-# Telegram bot uploads cap at 50 MB; the other platforms are in the same range. Mirrors
-# tools.image_source._MAX_INGEST_BYTES.
+# Telegram bot uploads cap at 50 MB; the other platforms are in the same range. Independent of
+# tools.image_source._MAX_HOST_READ_BYTES (250 MiB, local reads): do not sync the two.
 _FETCH_MAX_BYTES = 50 * 1024 * 1024
 
 _DENIED_PREFIXES = tuple(PurePosixPath(p) for p in _MEDIA_DELIVERY_DENIED_PREFIXES)
@@ -66,15 +67,13 @@ def _active_remote_env():
     """The live remote BaseEnvironment for the current session, or None (local backend / no env yet).
     Keyed by the session id the turn registered its sandbox under (falls back to the session key)."""
     from agent.prompt_builder import _REMOTE_TERMINAL_BACKENDS, _plugin_backend_is_remote
+    from gateway.platforms.base import _tenv
     from gateway.session_context import get_session_env
-    from tools.terminal_tool import _get_env_config, apply_task_env_overrides, resolve_task_overrides
     from tools.terminal_tool_lifecycle import get_active_env
-    task_id = get_session_env("HERMES_SESSION_ID") or get_session_env("HERMES_SESSION_KEY") or "default"
-    config = apply_task_env_overrides(_get_env_config(), resolve_task_overrides(task_id))
-    backend = str(config["env_type"]).strip().lower()
+    backend = _tenv("TERMINAL_ENV", "local").strip().lower()
     if backend not in _REMOTE_TERMINAL_BACKENDS and not _plugin_backend_is_remote(backend):
         return None
-    return get_active_env(task_id)
+    return get_active_env(get_session_env("HERMES_SESSION_ID") or get_session_env("HERMES_SESSION_KEY") or "default")
 
 
 def fetch_remote_media(path: str) -> Optional[str]:
@@ -86,8 +85,8 @@ def fetch_remote_media(path: str) -> Optional[str]:
     env = _active_remote_env()
     if env is None:
         return None
-    from gateway.platforms.base import (
-        DOCUMENT_CACHE_DIR, _log_safe_path, _normalize_media_tag_path, validate_media_delivery_path)
+    from gateway.platforms.base import DOCUMENT_CACHE_DIR, _normalize_media_tag_path, validate_media_delivery_path
+    from gateway.platforms.base_log_safety import _log_safe_path
     from tools.environments.base import FileFetchError
 
     remote_home = getattr(env, "_remote_home", None)
@@ -102,7 +101,9 @@ def fetch_remote_media(path: str) -> Optional[str]:
         # ``[ -f ]`` in fetch_file follows symlinks, so the link TARGET is what gets screened;
         # an unresolvable path fails closed rather than trusting the unresolved name.
         resolved = env.fetch_realpath(candidate)
-        if resolved is None or remote_path_is_denied(resolved, remote_home):
+        # The copy is renamed below, so the validator's basename rule can't see a sandbox .env.
+        if (resolved is None or remote_path_is_denied(resolved, remote_home)
+                or is_project_env_basename(posixpath.basename(resolved))):
             return None
         basename = re.sub(r"[^\w.\-]", "_", posixpath.basename(resolved)) or "file"
         dest = Path(DOCUMENT_CACHE_DIR) / f"remote_{uuid.uuid4().hex[:12]}_{basename}"

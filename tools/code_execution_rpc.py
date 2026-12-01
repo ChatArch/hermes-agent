@@ -9,7 +9,6 @@ files via ``env.execute()``.
 import base64
 import json
 import logging
-from tools.code_execution_env import _execute_remote_internal
 import secrets
 import shlex
 import socket
@@ -26,9 +25,15 @@ logger = logging.getLogger("tools.code_execution_tool")
 _TERMINAL_BLOCKED_PARAMS = {"background", "pty", "notify", "notify_on_complete", "watch_patterns", "heartbeat", "persist_on_release"}
 
 
-def _default_dispatch(task_id):
+def _default_dispatch(task_id, session_id=None, turn_id=None, conversation_id=None):
     from model_tools import handle_function_call
-    return lambda tool_name, tool_args: handle_function_call(tool_name, tool_args, task_id=task_id)
+    from tools.file_tools_read_tracking import programmatic_file_read
+
+    def dispatch(tool_name, tool_args):
+        with programmatic_file_read():
+            return handle_function_call(tool_name, tool_args, task_id=task_id, session_id=session_id,
+                                        turn_id=turn_id, conversation_id=conversation_id)
+    return dispatch
 
 
 def _private_dirs_cmd(root: str, *subdirs: str) -> str:
@@ -48,7 +53,7 @@ def _execute_checked(env, cmd: str, what: str, *, timeout: int, **kwargs) -> dic
     Used where a silent failure would ship secrets or code into a missing,
     half-written, or still-permissive remote path. The error carries the
     command output only, never the payload."""
-    result = _execute_remote_internal(env, cmd, cwd="/", timeout=timeout, **kwargs)
+    result = env.execute(cmd, cwd="/", timeout=timeout, **kwargs)
     if result.get("returncode", 1) != 0:
         raise RuntimeError(f"{what} failed: {result.get('output')!r}")
     return result
@@ -60,7 +65,7 @@ def _remote_write(env, remote_path: str, content: str, *, atomic: bool = False,
     (``check=True`` raises on failure via _execute_checked).
 
     The base64 payload always travels as ``stdin_data``: pipe-mode backends
-    (ssh, docker, local, singularity: the real shared-host ones) deliver it on
+    (ssh, docker, local: the real shared-host ones) deliver it on
     real stdin, so it never enters argv where a co-tenant can read it via
     ``/proc/*/cmdline``; ``BaseEnvironment.execute`` embeds it as a heredoc
     for heredoc-mode backends (modal, daytona, vercel), and managed_modal
@@ -74,7 +79,7 @@ def _remote_write(env, remote_path: str, content: str, *, atomic: bool = False,
     if check:
         return _execute_checked(env, cmd, f"remote file ship for {remote_path!r}",
                                 timeout=timeout, stdin_data=encoded)
-    return _execute_remote_internal(env, cmd, cwd="/", timeout=timeout, stdin_data=encoded)
+    return env.execute(cmd, cwd="/", timeout=timeout, stdin_data=encoded)
 
 
 def _rpc_token_ok(request: dict, rpc_token: str) -> bool:
@@ -199,16 +204,16 @@ def _rpc_server_loop(server_sock: socket.socket, task_id: str, tool_call_log: li
 
 def _rpc_poll_loop(env, rpc_dir: str, task_id: str, tool_call_log: list, tool_call_counter: list,
                    max_tool_calls: int, allowed_tools: frozenset, stop_event: threading.Event,
-                   rpc_token: str):
+                   rpc_token: str, session_id=None, turn_id=None, conversation_id=None):
     """Poll the remote filesystem for request files and answer them. Background thread; each
     ``env.execute()`` is an independent process, so this is safe alongside the script-execution
     thread. Malformed or unauthorized requests are removed without a response."""
-    dispatch = _default_dispatch(task_id)
+    dispatch = _default_dispatch(task_id, session_id, turn_id, conversation_id)
     poll_interval = 0.1
     quoted_rpc_dir = shlex.quote(rpc_dir)
     while not stop_event.is_set():
         try:
-            ls_result = _execute_remote_internal(env, f"ls -1 {quoted_rpc_dir}/req_* 2>/dev/null || true", cwd="/", timeout=10)
+            ls_result = env.execute(f"ls -1 {quoted_rpc_dir}/req_* 2>/dev/null || true", cwd="/", timeout=10)
             output = ls_result.get("output", "").strip()
             if not output:
                 stop_event.wait(poll_interval)
@@ -220,16 +225,16 @@ def _rpc_poll_loop(env, rpc_dir: str, task_id: str, tool_call_log: list, tool_ca
                     break
                 call_start = time.monotonic()
                 quoted_req_file = shlex.quote(req_file)
-                read_result = _execute_remote_internal(env, f"cat {quoted_req_file}", cwd="/", timeout=10)
+                read_result = env.execute(f"cat {quoted_req_file}", cwd="/", timeout=10)
                 try:
                     request = json.loads(read_result.get("output", ""))
                 except (json.JSONDecodeError, ValueError):
                     logger.debug("Malformed RPC request in %s", req_file)
-                    _execute_remote_internal(env, f"rm -f {quoted_req_file}", cwd="/", timeout=5)
+                    env.execute(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
                     continue
                 if not _rpc_token_ok(request, rpc_token):
                     logger.debug("Unauthorized RPC request in %s", req_file)
-                    _execute_remote_internal(env, f"rm -f {quoted_req_file}", cwd="/", timeout=5)
+                    env.execute(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
                     continue
                 seq = request.get("seq", 0)
                 if not isinstance(seq, int):
@@ -248,7 +253,7 @@ def _rpc_poll_loop(env, rpc_dir: str, task_id: str, tool_call_log: list, tool_ca
                 # on a shared-host backend.
                 _remote_write(env, f"{rpc_dir}/res_{seq:06d}", tool_result,
                               atomic=True, timeout=60)
-                _execute_remote_internal(env, f"rm -f {quoted_req_file}", cwd="/", timeout=5)
+                env.execute(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
         except Exception as e:
             if not stop_event.is_set():
                 logger.debug("RPC poll error: %s", e, exc_info=True)

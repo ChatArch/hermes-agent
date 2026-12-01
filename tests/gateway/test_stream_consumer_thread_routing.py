@@ -106,52 +106,6 @@ class TestOverflowFirstMessage:
         )
 
 
-class TestFeishuFallbackThreadRouting:
-    """Verify FeishuAdapter._send_raw_message avoids invalid thread creates."""
-
-    @pytest.mark.asyncio
-    async def test_thread_without_reply_anchor_never_creates_in_parent_chat(self):
-        """A thread destination without an anchor cannot use Feishu message.create."""
-        from plugins.platforms.feishu.adapter import FeishuAdapter
-
-        # We test the _send_raw_message method directly by mocking the client
-        adapter = MagicMock(spec=FeishuAdapter)
-
-        # Set up the real _send_raw_message logic manually
-        mock_client = MagicMock()
-        mock_create_response = SimpleNamespace(
-            success=lambda: True,
-            data=SimpleNamespace(message_id="new_msg_1"),
-        )
-        mock_client.im.v1.message.create = MagicMock(return_value=mock_create_response)
-
-        # Use the real implementation path
-        adapter._client = mock_client
-        adapter._build_create_message_body = FeishuAdapter._build_create_message_body
-        adapter._build_create_message_request = FeishuAdapter._build_create_message_request
-        adapter._fetch_last_message_in_thread = AsyncMock(return_value=None)
-        # _send_raw_message routes blocking SDK calls through _run_blocking
-        # (adapter-owned executor). On a MagicMock(spec=...) that method is
-        # auto-mocked and would swallow the real call, so wire a passthrough.
-        async def _run_blocking_passthrough(func, *args):
-            return func(*args)
-        adapter._run_blocking = _run_blocking_passthrough
-
-        # Call _send_raw_message with reply_to=None and thread_id in metadata
-        import json
-        with pytest.raises(ValueError, match="reply anchor"):
-            await FeishuAdapter._send_raw_message(
-                adapter,
-                chat_id="oc_main_chat",
-                msg_type="text",
-                payload=json.dumps({"text": "hello"}),
-                reply_to=None,
-                metadata={"thread_id": "omt_topic_abc"},
-            )
-        mock_client.im.v1.message.create.assert_not_called()
-        mock_client.im.v1.message.reply.assert_not_called()
-
-
 class TestFallbackResendThreading:
     """#103068: a full fallback resend replaces the preview, so it must land in
     the originating thread; tail continuations keep their unthreaded delivery."""

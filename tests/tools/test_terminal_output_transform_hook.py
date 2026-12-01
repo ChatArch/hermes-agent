@@ -21,7 +21,6 @@ def _make_env_config(tmp_path, **overrides):
         "host_cwd": None,
         "modal_mode": "auto",
         "docker_image": "",
-        "singularity_image": "",
         "modal_image": "",
         "daytona_image": "",
     }
@@ -39,7 +38,7 @@ def _run_terminal(
     approval=None,
     command="echo hello",
 ):
-    mock_env = MagicMock(spec=LocalEnvironment)
+    mock_env = MagicMock()
     mock_env.execute.return_value = {"output": output, "returncode": returncode}
 
     monkeypatch.setattr(
@@ -98,7 +97,7 @@ def test_large_process_output_is_bounded_before_sudo_and_plugin_hooks(
     monkeypatch, tmp_path
 ):
     limit = 10_000
-    monkeypatch.setattr("tools.tool_output_limits.get_max_bytes", lambda: limit)
+    monkeypatch.setattr("tools.results.get_max_bytes", lambda: limit)
     monkeypatch.setattr(
         terminal_tool_module, "_get_env_config", lambda: _make_env_config(tmp_path)
     )

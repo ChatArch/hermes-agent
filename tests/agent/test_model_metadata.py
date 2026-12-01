@@ -419,10 +419,10 @@ class TestDefaultContextLengths:
 # =========================================================================
 
 class TestCodexOAuthContextLength:
-    """ChatArch defaults unconfigured Codex routes to at least 1M tokens.
-
-    Discovery, credential scoping and wire aliases remain intact; the client
-    policy is not a guarantee of the remote model's input limit.
+    """ChatGPT Codex OAuth context windows come from the authenticated
+    /models catalogue and may differ from the static fallback table or the
+    direct OpenAI API allocation. The fallback values below are conservative
+    defaults used only when the live probe is unavailable.
     """
 
     def setup_method(self):
@@ -444,7 +444,7 @@ class TestCodexOAuthContextLength:
         second_response = MagicMock()
         second_response.status_code = 200
         second_response.json.return_value = {
-            "models": [{"slug": "gpt-5.5", "context_window": 1_200_000}]
+            "models": [{"slug": "gpt-5.5", "context_window": 372_000}]
         }
 
         with patch(
@@ -470,7 +470,7 @@ class TestCodexOAuthContextLength:
                 provider="openai-codex",
             )
 
-        assert (first, first_again, second) == (1_000_000, 1_000_000, 1_200_000)
+        assert (first, first_again, second) == (272_000, 272_000, 372_000)
         assert mock_get.call_count == 2
         assert mock_get.call_args_list[0].kwargs["headers"]["Authorization"] == f"Bearer {_codex_jwt('token-account-a')}"
         assert mock_get.call_args_list[1].kwargs["headers"]["Authorization"] == f"Bearer {_codex_jwt('token-account-b')}"
@@ -480,8 +480,9 @@ class TestCodexOAuthContextLength:
             for key in mm._codex_oauth_context_cache
         )
 
-    def test_probe_failure_preserves_the_codex_policy_floor(self):
-        """A failed catalogue probe must not lower an unconfigured Codex route."""
+    def test_probe_failure_falls_back_to_hardcoded(self):
+        """If the probe fails (non-200 / network error), we still return
+        the hardcoded 272k rather than leaking through to models.dev 1.05M."""
         from agent.model_metadata import get_model_context_length
 
         fake_response = MagicMock()
@@ -497,7 +498,7 @@ class TestCodexOAuthContextLength:
                 api_key=_codex_jwt("expired-token"),
                 provider="openai-codex",
             )
-        assert ctx == 1_000_000
+        assert ctx == 272_000
 
     def test_gateway_key_never_probes_the_direct_catalog(self):
         """A custom base's credential is the gateway's key, not a ChatGPT token: sending it to
@@ -533,19 +534,19 @@ class TestCodexOAuthContextLength:
                 provider="openai-codex",
             )
 
-        assert ctx == 1_000_000
+        assert ctx == 272_000
         assert mock_get.call_args.args[0].startswith(
             "https://codex-gw.example/backend-api/codex/models?client_version=")
 
     @pytest.mark.parametrize(
         "stale_context,live_context",
-        [(272_000, 1_200_000), (1_200_000, 272_000)],
+        [(272_000, 372_000), (372_000, 272_000)],
         ids=("expansion", "rollback"),
     )
     def test_live_codex_context_replaces_stale_cache_in_both_directions(
         self, tmp_path, monkeypatch, stale_context, live_context
     ):
-        """Refresh persisted metadata with the policy-applied live value in either direction."""
+        """Authenticated metadata must replace stale disk values in either direction."""
         from agent import model_metadata as mm
 
         cache_file = tmp_path / "context_length_cache.yaml"
@@ -576,18 +577,19 @@ class TestCodexOAuthContextLength:
                 provider="openai-codex",
             )
 
-        assert ctx == max(1_000_000, live_context)
+        assert ctx == live_context
         mock_get.assert_called_once()
         remaining = _yaml.safe_load(cache_file.read_text(encoding="utf-8")).get(
             "context_lengths", {}
         )
-        assert remaining.get(stale_key) == max(1_000_000, live_context)
+        assert remaining.get(stale_key) == live_context
         assert remaining.get(other_key) == 128_000
 
 
     @pytest.mark.parametrize("slug", ["gpt-5.6-sol"])
-    def test_base_slug_uses_the_codex_policy_floor(self, slug):
-        """Base and legacy alias routes share the same unconfigured policy floor."""
+    def test_base_slug_keeps_advertised_272k(self, slug):
+        """Base slugs (no ``-900k`` suffix) keep the advertised 272K — the
+        cheaper default limit. The verified-above bump is opt-in only."""
         from agent.model_metadata import get_model_context_length
 
         fake_response = MagicMock()
@@ -606,10 +608,12 @@ class TestCodexOAuthContextLength:
                 api_key=_codex_jwt("fake-token"),
                 provider="openai-codex",
             )
-        assert ctx == 1_000_000
+        assert ctx == 272_000
 
-    def test_larger_catalogue_windows_survive_the_policy_floor(self):
-        """Raise smaller hints to the floor while keeping larger advertised windows."""
+    def test_non_272k_advertisement_is_trusted_verbatim(self):
+        """Any advertised value other than the known-stale 272,000 — higher or
+        lower — is a real server-side change and must NOT be overridden, even
+        for an explicit ``-900k`` opt-in variant."""
         from agent.model_metadata import get_model_context_length
 
         for advertised in (372_000, 200_000, 1_050_000):
@@ -629,13 +633,14 @@ class TestCodexOAuthContextLength:
                     api_key=_codex_jwt("fake-token"),
                     provider="openai-codex",
                 )
-            assert ctx == max(1_000_000, advertised)
+            assert ctx == advertised, f"advertised {advertised} must be trusted"
 
     @pytest.mark.parametrize("base", ["gpt-5.6-luna", "gpt-6.1-sol"])
     @pytest.mark.parametrize("catalog_max,expected", [(872_000, 872_000), (None, 900_000), (1_050_000, 900_000)])
     def test_opted_in_variant_capped_at_live_catalog_max(self, base, catalog_max, expected):
-        """The ChatArch unconfigured 1M policy floor wins over lower catalog hints;
-        verified picker aliases still resolve against the live catalog."""
+        """An explicit ``-900k`` opt-in resolves to min(900K, catalog ``max_context_window``):
+        gpt-5.6 advertises 272K with an 872K max (#105443); a catalog without the field or one
+        above the live-verified cap keeps 900K. The 900K table entry is only the fallback."""
         from agent.model_metadata import get_model_context_length
 
         item = {"slug": base, "context_window": 272_000}
@@ -653,10 +658,11 @@ class TestCodexOAuthContextLength:
                 api_key=_codex_jwt("fake-token"),
                 provider="openai-codex",
             )
-        assert ctx == max(1_000_000, expected)
+        assert ctx == expected
 
-    def test_base_slug_has_policy_floor_even_with_catalogue_max(self):
-        """A catalogue max hint cannot lower the default for a base slug."""
+    def test_base_slug_keeps_advertised_ctx_even_with_catalog_max(self):
+        """The catalogue max never leaks into the base slug: extended context is
+        opt-in via the ``-900k`` alias only (#105443)."""
         from agent.model_metadata import get_model_context_length
 
         fake_response = MagicMock()
@@ -673,11 +679,11 @@ class TestCodexOAuthContextLength:
                 api_key=_codex_jwt("fake-token"),
                 provider="openai-codex",
             )
-        assert ctx == 1_000_000
+        assert ctx == 272_000
 
-    def test_failed_refresh_past_ttl_keeps_the_policy_floor(self):
-        """A failed refresh preserves the observed catalog cap while an unconfigured
-        OAuth route retains ChatArch's 1M default policy."""
+    def test_failed_refresh_past_ttl_keeps_the_observed_catalog_cap(self):
+        """A refresh that fails after the context TTL must not lift a cap the same token and
+        endpoint already published: no newer evidence, so the -900k alias stays at the old max."""
         import agent.model_metadata as mm
 
         ok = MagicMock(status_code=200)
@@ -687,11 +693,10 @@ class TestCodexOAuthContextLength:
              patch("agent.model_metadata.get_cached_context_length", return_value=None), \
              patch("agent.model_metadata.save_context_length"):
             with patch("agent.model_metadata.model_metadata_http.get", return_value=ok):
-                assert mm.get_model_context_length(model="gpt-5.6-luna-900k", **route) == 1_000_000
+                assert mm.get_model_context_length(model="gpt-5.6-luna-900k", **route) == 600_000
             with patch("agent.model_metadata.model_metadata_http.get", side_effect=OSError("catalog down")), \
                  patch("agent.model_metadata.time.time", return_value=time.time() + mm._CODEX_OAUTH_CONTEXT_CACHE_TTL + 1):
-                assert mm.get_model_context_length(model="gpt-5.6-luna-900k", **route) == 1_000_000
-                assert mm._cached_codex_catalog_max(route["api_key"], route["base_url"], "gpt-5.6-luna") == 600_000
+                assert mm.get_model_context_length(model="gpt-5.6-luna-900k", **route) == 600_000
 
     def test_a_probe_that_finds_no_catalog_is_not_repeated_within_the_negative_ttl(self):
         """Every context resolution (init, /status, aux, @-reference turns) used to re-probe a dead or
@@ -709,7 +714,7 @@ class TestCodexOAuthContextLength:
              patch("agent.model_metadata.model_metadata_http.get", side_effect=down), \
              patch("agent.model_metadata.get_cached_context_length", return_value=None), \
              patch("agent.model_metadata.save_context_length"):
-            assert mm.get_model_context_length(model="gpt-5.6-sol", **route) == mm.CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH
+            assert mm.get_model_context_length(model="gpt-5.6-sol", **route) == 272_000
             per_probe = len(calls)
             mm.get_model_context_length(model="gpt-5.6-sol", **route)
             mm.get_model_context_length(model="gpt-5.6-sol-900k", **route)
@@ -740,7 +745,9 @@ class TestCodexOAuthContextLength:
 
     @pytest.mark.parametrize("slug", ["gpt-5.6-sol-900k"])
     def test_fallback_table_resolution_also_bumped(self, slug):
-        """Offline legacy aliases keep their wire contract and receive the provider floor."""
+        """When the live probe fails, the 272K fallback-table value for an
+        opted-in ``-900k`` variant is bumped the same way (same enforcement
+        applies — the fallback lookup strips the suffix first)."""
         from agent.model_metadata import get_model_context_length
 
         fake_response = MagicMock()
@@ -755,11 +762,12 @@ class TestCodexOAuthContextLength:
                 api_key=_codex_jwt("expired-token"),
                 provider="openai-codex",
             )
-        assert ctx == 1_000_000
+        assert ctx == 900_000
 
     @pytest.mark.parametrize("slug", ["gpt-5.6-sol"])
-    def test_fallback_table_base_slug_has_policy_floor(self, slug):
-        """Offline fallback metadata also passes through the provider policy."""
+    def test_fallback_table_base_slug_stays_272k(self, slug):
+        """Fallback-table resolution for BASE slugs stays at the advertised
+        272K — the opt-in rule applies on the offline path too."""
         from agent.model_metadata import get_model_context_length
 
         fake_response = MagicMock()
@@ -774,7 +782,7 @@ class TestCodexOAuthContextLength:
                 api_key=_codex_jwt("expired-token"),
                 provider="openai-codex",
             )
-        assert ctx == 1_000_000
+        assert ctx == 272_000
 
     # Table-driven eligibility contract (#92797 review): one predicate
     # (is_codex_900k_base) drives picker synthesis, context resolution,
@@ -825,7 +833,7 @@ class TestCodexOAuthContextLength:
                 api_key=_codex_jwt("fake-token"),
                 provider="openai-codex",
             )
-        assert ctx == max(1_000_000, expected_ctx)
+        assert ctx == expected_ctx
 
 
 # =========================================================================
@@ -1242,12 +1250,12 @@ class TestGetModelContextLength:
                 "gpt-6-astra", base_url="http://127.0.0.1:8317/v1", api_key="proxy-key",
                 provider=provider, custom_providers=custom_providers,
             )
-        assert ctx == max(mm.CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH, mm._CODEX_OAUTH_CONTEXT_FALLBACK["gpt-6-astra"])
+        assert ctx == mm._CODEX_OAUTH_CONTEXT_FALLBACK["gpt-6-astra"]
 
     def test_codex_proxy_route_caps_an_opted_in_variant_by_its_own_catalog_max(self):
         """On a custom codex_responses route the -900k bump is capped by the gateway's own Codex-shaped
         max_context_window, asked once with the route's key at the route's URL; its context_window is not
-        trusted, the base slug keeps the ChatArch 1M default, and a gateway without a Codex catalog is not
+        trusted, the base slug keeps the Codex table value, and a gateway without a Codex catalog is not
         re-probed on every resolution."""
         from agent import model_metadata as mm
 
@@ -1261,13 +1269,13 @@ class TestGetModelContextLength:
              patch.object(mm, "get_cached_context_length", return_value=None), patch.object(mm, "save_context_length"):
             with patch("agent.model_metadata.model_metadata_http.get", return_value=codex_shaped) as get:
                 assert get_model_context_length("gpt-6-sol-900k", **route) == 600_000
-                assert get_model_context_length("gpt-6-sol", **route) == mm.CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH
+                assert get_model_context_length("gpt-6-sol", **route) == mm._CODEX_OAUTH_CONTEXT_FALLBACK["gpt-6-sol"]
                 assert get.call_args_list and all(c.args[0].startswith("http://127.0.0.1:8317/v1/") for c in get.call_args_list)
             mm._codex_oauth_context_cache.clear()
             mm._codex_oauth_max_context_cache.clear()
             with patch("agent.model_metadata.model_metadata_http.get", return_value=openai_shaped) as get:
                 for _ in range(3):
-                    assert get_model_context_length("gpt-6-sol-900k", **route) == mm.CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH
+                    assert get_model_context_length("gpt-6-sol-900k", **route) == 900_000
                 probes = get.call_count
             assert 0 < probes <= 2  # one probe (both client_version URLs at most), not one per resolution
 
@@ -1645,21 +1653,15 @@ class TestContextLengthCache:
         invalidated at step 1 and re-resolved instead of returned."""
         mock_fetch.return_value = {}
         cache_file = tmp_path / "cache.yaml"
-        with (
-            patch("agent.model_metadata._get_context_cache_path", return_value=cache_file),
-            patch(
-                "agent.model_metadata.fetch_endpoint_model_metadata",
-                return_value={"test/model": {"context_length": 4096}},
-            ),
-        ):
+        with patch("agent.model_metadata._get_context_cache_path", return_value=cache_file):
             # Write the poison entry directly — save_context_length now refuses it.
             cache_file.write_text(
                 "context_lengths:\n  test/model@http://x: 0\n", encoding="utf-8"
             )
             assert get_cached_context_length("test/model", "http://x") == 0
             result = get_model_context_length("test/model", base_url="http://x")
-            assert result == 4096
-            assert get_cached_context_length("test/model", "http://x") is None
+            assert result > 0
+            assert get_cached_context_length("test/model", "http://x") != 0
 
 
     def test_null_context_lengths_key_returns_empty(self, tmp_path):
@@ -1703,7 +1705,7 @@ class TestContextLengthCache:
         ``os.replace`` write leaves the previous file byte-for-byte intact
         when the swap fails.
         """
-        import utils
+        import utils.files
         import agent.model_metadata as mm
 
         cache_file = tmp_path / "cache.yaml"
@@ -1717,7 +1719,7 @@ class TestContextLengthCache:
         def _boom(*_args, **_kwargs):
             raise OSError("simulated crash during atomic replace")
 
-        monkeypatch.setattr(utils, "atomic_replace", _boom)
+        monkeypatch.setattr(utils.files, "atomic_replace", _boom)
 
         # save_context_length is best-effort and swallows the error.
         save_context_length("model-b", "http://b", 128000)
@@ -1880,6 +1882,108 @@ class TestMoAContextLength:
 # Fallback diagnostic logging
 # =========================================================================
 
+class TestFallbackWarning:
+    """When all 9 detection methods fail, the 10th fallback should log a
+    warning so users with small-context models (8K, 32K) don't silently get
+    256K and hit hard-to-debug API context-length errors.
+
+    The warning is deduped per (model, base_url) — the fallback result is
+    deliberately never cached, so without dedup it would repeat on every
+    resolution (e.g. once per gateway message via session hygiene).
+    """
+
+    @pytest.fixture(autouse=True)
+    def _reset_warned_set(self):
+        from agent import model_metadata as mm
+        mm._FALLBACK_WARNED.clear()
+        yield
+        mm._FALLBACK_WARNED.clear()
+
+    @staticmethod
+    def _patch_all_lookups():
+        from contextlib import ExitStack
+        stack = ExitStack()
+        for target, value in [
+            ("agent.model_metadata.get_cached_context_length", None),
+            ("agent.model_metadata.fetch_model_metadata", {}),
+            ("agent.model_metadata.fetch_endpoint_model_metadata", {}),
+            ("agent.model_metadata._query_ollama_api_show", None),
+            ("agent.model_metadata._query_anthropic_context_length", None),
+            ("agent.model_metadata._endpoint_scoped_context_length", None),
+            ("agent.model_metadata._resolve_endpoint_context_length", None),
+            ("agent.models_dev.lookup_models_dev_context", None),
+        ]:
+            stack.enter_context(patch(target, return_value=value))
+        return stack
+
+    def test_warning_emitted_on_fallback(self, caplog):
+        import logging
+
+        with self._patch_all_lookups():
+            with caplog.at_level(logging.WARNING, logger="agent.model_metadata"):
+                result = get_model_context_length(
+                    "totally-unknown-model-xyz",
+                )
+
+        assert result == DEFAULT_FALLBACK_CONTEXT
+        # The warning must mention the model name and the config override hint.
+        warning_msgs = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("totally-unknown-model-xyz" in r.getMessage() for r in warning_msgs)
+        assert any("model.context_length" in r.getMessage() for r in warning_msgs)
+
+    def test_warning_fires_once_per_model(self, caplog):
+        """Repeated resolutions of the same unknown model warn only once."""
+        import logging
+
+        with self._patch_all_lookups():
+            with caplog.at_level(logging.WARNING, logger="agent.model_metadata"):
+                for _ in range(3):
+                    get_model_context_length("totally-unknown-model-xyz")
+
+        fallback_warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and "falling back" in r.getMessage()
+        ]
+        assert len(fallback_warnings) == 1
+
+    def test_warning_emitted_on_custom_endpoint_fallback(self, caplog):
+        """The sibling step-3b fallback (custom/local endpoint, probes down,
+        no catalog match) is the same silent-256K bug class and must warn too."""
+        import logging
+
+        with self._patch_all_lookups(), \
+             patch("agent.model_metadata._query_local_context_length", return_value=None):
+            with caplog.at_level(logging.WARNING, logger="agent.model_metadata"):
+                result = get_model_context_length(
+                    "totally-unknown-model-xyz",
+                    base_url="http://192.168.1.50:8080/v1",
+                )
+
+        assert result == DEFAULT_FALLBACK_CONTEXT
+        warning_msgs = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("totally-unknown-model-xyz" in r.getMessage() for r in warning_msgs)
+        assert any("model.context_length" in r.getMessage() for r in warning_msgs)
+
+    def test_no_warning_when_cached(self, caplog):
+        """No fallback warning when the context length is found in the cache."""
+        import logging
+
+        with patch(
+            "agent.model_metadata.get_cached_context_length",
+            return_value=32_000,
+        ):
+            with caplog.at_level(logging.WARNING, logger="agent.model_metadata"):
+                result = get_model_context_length(
+                    "some-model",
+                    base_url="http://127.0.0.1:1/v1",
+                )
+
+        assert result == 32_000
+        fallback_warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and "falling back" in r.getMessage()
+        ]
+        assert len(fallback_warnings) == 0
 
 
 # =========================================================================

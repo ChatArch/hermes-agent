@@ -35,26 +35,6 @@ class TestCodexTransportBasic:
 
 class TestCodexBuildKwargs:
 
-    @pytest.mark.parametrize("model", ["gpt-6-astra", "openai/gpt-6-astra"])
-    @pytest.mark.parametrize("effort, expected", [
-        ("low", "low"), ("medium", "medium"), ("high", "high"),
-        ("xhigh", "xhigh"), ("max", "max"), ("ultra", "max"),
-        ("minimal", "low"), ("none", None),
-    ])
-    def test_astra_copilot_forwards_configured_reasoning(self, transport, model, effort, expected):
-        from agent.reasoning_params import ReasoningParamsMixin
-        from hermes_constants import resolve_reasoning_config
-
-        reasoning = resolve_reasoning_config({"agent": {"reasoning_effort": effort}}, model)
-        agent = SimpleNamespace(model=model, reasoning_config=reasoning)
-        kw = transport.build_kwargs(
-            model=model, messages=[{"role": "user", "content": "Hi"}],
-            provider="github-copilot", is_github_responses=True,
-            reasoning_config=reasoning,
-            github_reasoning_extra=ReasoningParamsMixin._github_models_reasoning_extra_body(agent),
-        )
-        assert kw.get("reasoning") == ({"effort": expected, "summary": "auto"} if expected else None)
-
     def test_astra_direct_request_applies_model_contract_after_overrides(self, transport):
         kw = transport.build_kwargs(
             model="gpt-6-astra",
@@ -152,10 +132,7 @@ class TestCodexBuildKwargs:
             )
             assert "prompt_cache_options" not in kw
             assert kw["store"] is True
-            if base_url == "https://api.openai.com/v1":
-                assert "prompt_cache_options" not in kw.get("extra_body", {})
-            else:
-                assert kw["extra_body"]["prompt_cache_options"] == {"ttl": "30m"}
+            assert kw["extra_body"]["prompt_cache_options"] == {"ttl": "30m"}
         assert caplog.text.count("Dropped prompt_cache_options") == 1
         assert "extra_body" in caplog.text
 
@@ -226,14 +203,20 @@ class TestCodexBuildKwargs:
         )
         assert kw1["prompt_cache_key"] != kw2["prompt_cache_key"]
 
-    def test_github_responses_drops_message_item_id_end_to_end(self, transport):
-        # #32716: Copilot binds codex_message_items ids to a backend
+    def test_id_binding_responses_endpoint_drops_message_item_id_end_to_end(self, transport):
+        # #32716: an endpoint (Copilot was the first) binds codex_message_items ids to a backend
         # "connection" that doesn't survive credential rotation, a gateway
         # restart, or load-balancer churn — replaying a stale id gets HTTP
         # 401 "input item ID does not belong to this connection", even for
         # ids well under the #27038 64-char length cap. build_kwargs must
-        # thread is_github_responses through to the input converter so the
-        # id never reaches the request.
+        # resolve the endpoint's replay_item_ids quirk from base_url and thread
+        # it to the input converter so the id never reaches the request.
+        from unittest.mock import patch
+
+        from providers.base import ProviderProfile
+
+        binding = ProviderProfile(name="acme-responses", base_url="https://api.acme-responses.test",
+                                  api_mode="codex_responses", responses_replay_item_ids=False)
         messages = [
             {"role": "system", "content": "You are Hermes."},
             {
@@ -251,10 +234,12 @@ class TestCodexBuildKwargs:
                 ],
             },
         ]
-        kw = transport.build_kwargs(
-            model="gpt-5.5", messages=messages, tools=[],
-            is_github_responses=True,
-        )
+        with patch("providers.profile_for_host",
+                   side_effect=lambda url, *_a, **_kw: binding if "api.acme-responses.test" in url else None):
+            kw = transport.build_kwargs(
+                model="gpt-5.5", messages=messages, tools=[],
+                base_url="https://api.acme-responses.test",
+            )
         message_item = next(item for item in kw["input"] if item.get("type") == "message")
         assert "id" not in message_item
         assert message_item["phase"] == "final_answer"
@@ -1676,7 +1661,7 @@ class TestCodexNormalizeResponse:
         nr = transport.normalize_response(r)
         assert nr.codex_message_items == [
             {
-                "type": "message",
+                "type": "message", "_codex_output_index": 0,
                 "role": "assistant",
                 "status": "completed",
                 "content": [{"type": "output_text", "text": "Hello world"}],
@@ -1872,7 +1857,7 @@ class TestCodexTransportXaiServiceTierStrip:
             model="gpt-5.5",
             messages=[{"role": "user", "content": "hi"}],
             tools=[],
-            is_github_responses=True,
+            base_url="https://api.githubcopilot.com",
             request_overrides={"service_tier": "priority"},
         )
         assert kw.get("service_tier") == "priority"
@@ -1976,3 +1961,45 @@ def test_text_verbosity_reaches_responses_body_only_when_configured(transport):
     )
     chat = get_transport("chat_completions").build_kwargs(model="gpt-5.1", messages=msgs, text_verbosity="low")
     assert "text" not in chat and "text" not in (chat.get("extra_body") or {})
+
+
+class TestOpenAIReasoningWireProjection:
+    """Explicit ``reasoning_effort: none`` and non-reasoning OpenAI models on the Responses wire
+    (#75227, #76255): a disable is sent as ``effort: none`` where the model accepts it — omitting the
+    field leaves the model's default effort on — and chat-era models on api.openai.com, which 400 on any
+    ``reasoning`` key, get no ``reasoning`` field at all."""
+
+    OPENAI = "https://api.openai.com/v1"
+
+    def _reasoning(self, transport, model, reasoning_config, base_url=OPENAI):
+        kw = transport.build_kwargs(model=model, messages=[{"role": "user", "content": "Hi"}], tools=[],
+                                    base_url=base_url, reasoning_config=reasoning_config)
+        return kw.get("reasoning")
+
+    def test_explicit_none_is_sent_and_unset_keeps_the_default(self, transport):
+        assert self._reasoning(transport, "gpt-5.6-sol", {"enabled": False}) == {"effort": "none"}
+        assert self._reasoning(transport, "gpt-5.6-sol", None) == {"effort": "medium", "summary": "auto", "context": "all_turns"}
+        # Astra's vocabulary has no ``none``: nothing to send, never an escalated level.
+        assert self._reasoning(transport, "gpt-6-astra", {"enabled": False}) is None
+
+    def test_disable_the_route_cannot_express_is_reported_once(self, transport, caplog):
+        """#75227: a disable the vocabulary cannot carry (Astra has no ``none``) is reported as an unsupported
+        configuration — the model's default effort stays on — instead of silently omitted; once per model."""
+        import logging
+        from agent.transports import codex as codex_transport
+        codex_transport._UNPROJECTABLE_DISABLE_WARNED.discard("gpt-6-astra")
+        with caplog.at_level(logging.WARNING, logger="agent.transports.codex"):
+            for _ in range(2):
+                assert self._reasoning(transport, "gpt-6-astra", {"enabled": False}) is None
+        warned = [r.getMessage() for r in caplog.records
+                  if r.name == "agent.transports.codex" and r.levelno >= logging.WARNING]
+        assert len(warned) == 1 and "gpt-6-astra" in warned[0], caplog.text
+
+    @pytest.mark.parametrize("model", ["gpt-4o-mini", "gpt-4.1-mini", "openai/gpt-4o", "ft:gpt-4o-mini:acme::abc1"])
+    def test_chat_era_openai_models_get_no_reasoning_field_on_the_official_origin(self, transport, model):
+        for rc in (None, {"enabled": True, "effort": "high"}, {"enabled": False}):
+            assert self._reasoning(transport, model, rc) is None, (model, rc)
+        # Reasoning models on the same origin and the same id on a relay keep the dial (the relay may translate).
+        assert self._reasoning(transport, "o4-mini", None) == {"effort": "medium", "summary": "auto"}
+        assert self._reasoning(transport, model, {"enabled": True, "effort": "high"},
+                               base_url="https://relay.example.com/v1") == {"effort": "high", "summary": "auto"}

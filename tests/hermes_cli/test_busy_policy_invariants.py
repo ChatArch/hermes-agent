@@ -15,10 +15,7 @@ from hermes_cli.commands import (
 
 def test_bypass_set_is_derived_from_registry():
     expected = frozenset(
-        name
-        for cmd in COMMAND_REGISTRY
-        if cmd.busy_policy != "reject"
-        for name in (cmd.name, *cmd.aliases)
+        cmd.name for cmd in COMMAND_REGISTRY if cmd.busy_policy != "reject"
     )
     assert ACTIVE_SESSION_BYPASS_COMMANDS == expected
 

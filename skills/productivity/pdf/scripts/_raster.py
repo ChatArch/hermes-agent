@@ -9,7 +9,6 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-_PDFTOPPM_TIMEOUT_SECONDS = 60
 
 def available_backends() -> list[str]:
     """Names of usable rasterizer backends, in preference order."""
@@ -27,7 +26,7 @@ def available_backends() -> list[str]:
 def missing_hints() -> list[str]:
     """Install hints for when no backend is available."""
     return [
-        "python3 -m pip install pypdfium2",
+        "pypdfium2: rerun with the documents interpreter $PY from the pdf skill's Prerequisites setup block",
         "poppler-utils (provides pdftoppm), e.g. apt-get install poppler-utils",
     ]
 
@@ -60,7 +59,6 @@ def _via_pdfium(pdf_path: str, page: int, dpi: int, password: str | None):
 
 
 def _via_pdftoppm(pdf_path: str, page: int, dpi: int, password: str | None):
-    """Bound the single-page converter and never retain password-bearing timeout state."""
     from PIL import Image
     with tempfile.TemporaryDirectory() as tmp:
         prefix = str(Path(tmp) / "page")
@@ -68,15 +66,7 @@ def _via_pdftoppm(pdf_path: str, page: int, dpi: int, password: str | None):
         if password:
             cmd += ["-upw", password]
         cmd += [pdf_path, prefix]
-        timed_out = False
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                                  timeout=_PDFTOPPM_TIMEOUT_SECONDS, check=False)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-        if timed_out:
-            # Raise after leaving the handler: hiding a chain would still retain its argv.
-            raise ValueError(f"pdftoppm timed out after {_PDFTOPPM_TIMEOUT_SECONDS} seconds")
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=False)
         if proc.returncode != 0:
             raise ValueError(f"pdftoppm failed: {proc.stderr.strip()}")
         produced = sorted(Path(tmp).glob("page*.png"))

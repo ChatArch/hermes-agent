@@ -13,17 +13,16 @@ def test_reasoning_menu_orders_minimal_before_low(monkeypatch):
     monkeypatch.setattr("hermes_cli.curses_ui.curses_radiolist", _fake_radiolist)
 
     selected = _prompt_reasoning_effort_selection(
-        ["max", "low", "minimal", "medium", "high"],
+        ["low", "minimal", "medium", "high"],
         current_effort="medium",
     )
 
     assert selected == "medium"
-    assert [item.split()[0] for item in captured["items"][:5]] == [
+    assert [item.split()[0] for item in captured["items"][:4]] == [
         "minimal",
         "low",
         "medium",
         "high",
-        "max",
     ]
 
 

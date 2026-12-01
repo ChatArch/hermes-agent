@@ -4,22 +4,29 @@ Everything funnels through :func:`resolve_image_source` so size and magic-byte c
 exactly once. Images are the default; video callers opt in via ``permitted=("video",)``.
 Security (GHSA-gpxw-6wxv-w3qq): under a non-local backend vision is confined like the file
 tools — host-read only inside a media cache (bind-mounted into the sandbox), anything else is
-exec-read *inside the sandbox*, so ``vision_analyze('/etc/passwd')`` never reads the host.
+exec-read *inside the sandbox*, so ``vision_analyze('/etc/passwd')`` never reads the host. In a
+hosted scope there are no host reads at all: every path is read in the agent's own sandbox.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
-import binascii
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-# Raw-bytes INGEST budget: deliberately the 50MB download cap, NOT the 20MB provider
-# payload cap — that one is enforced post-resize at the call sites.
+# Raw-bytes INGEST budget for sandbox and data: sources (50 MiB). The sandbox exec-read returns
+# the file as base64 on stdout, so captured text + decoded bytes + copies peak near 4x the file
+# in this process; it stays at the 50MB download cap. HTTP downloads keep their own stream cap
+# (vision_tools._VISION_MAX_DOWNLOAD_BYTES).
 _MAX_INGEST_BYTES = 50 * 1024 * 1024
+# Host-file reads (250 MiB): bounded during the read, big enough for full-res camera/scan
+# images, which call sites downscale before the 20MB provider payload cap.
+_MAX_HOST_READ_BYTES = 250 * 1024 * 1024
+# Chunk size for host reads whose st_size under-reports (see _read_host_bytes_bounded).
+_HOST_READ_CHUNK = 1024 * 1024
 
 
 class ImageResolutionError(Exception):
@@ -64,49 +71,54 @@ async def resolve_image_source(
         if reason:
             raise SourceUnsafe(reason, src=s)
         return _finalize(await _download_to_bytes(s), "", "http", s, permitted)
-    if s.lower().startswith("ssh://"):
-        from gateway.media_materializer import _parse_resource
-        from tools.terminal_tool import resolve_task_overrides
-        overrides = resolve_task_overrides(ctx.task_id)
-        alias = overrides.get("ssh_alias") if overrides.get("env_type") == "ssh" else None
-        try:
-            ref = _parse_resource(s, ssh_alias=alias)
-        except (ValueError, PermissionError) as exc:
-            raise SourceUnsafe(str(exc), src=s) from exc
-        return await _resolve_container_fallback(Path(ref.path), ctx, s, permitted)
     if _SCHEME_RE.match(s) and not s.lower().startswith("file://"):
         raise UnsupportedScheme(
-            "Unrecognized image source scheme. Use an http(s) URL, a backend "
-            "file path, a file:// URI, an ssh:// URI for the current target, or a data: URL.",
+            "Unrecognized image source scheme. Use an http(s) URL, a local "
+            "file path, a file:// URI, or a data: URL.",
             src=s)
-    # Resolve backend ownership before expanding '~': the gateway user's home
-    # is not the SSH user's home, and process-global TERMINAL_ENV is only a default.
-    gateway_file = s.lower().startswith("file://")
-    candidate = s
-    if gateway_file:
-        from gateway.media_materializer import _parse_resource
-        try:
-            candidate = _parse_resource(s, ssh_alias=None).path
-        except (ValueError, PermissionError) as exc:
-            raise SourceUnsafe(str(exc), src=s) from exc
-    local = _is_local_terminal_backend(ctx.task_id)
-    p, data = await asyncio.to_thread(_read_host_source, candidate, ctx, local, s)
-    if data is not None:
+    # Everything else is a filesystem path — including bare relative names like "pic.png"
+    # (a path-shape gate here regressed them once).
+    candidate = s[len("file://"):] if s.lower().startswith("file://") else s
+    p = Path(os.path.expanduser(candidate))
+    host_target = _permitted_host_read_target(p, ctx)
+    # Local backend only: under a sandbox a miss must still reach the in-container read, so the
+    # confinement boundary in this module's docstring holds.
+    if host_target is not None and not host_target.is_file() and _is_local_terminal_backend():
+        alt = _on_disk_spelling(p)
+        if alt is not None:
+            host_target = _permitted_host_read_target(alt, ctx)
+    if host_target is not None and host_target.is_file():
+        _guard_credential_read(host_target, s)
+        # Videos are never downscaled and video_analyze refuses over 50 MB of base64, so the
+        # larger host budget only helps images; videos keep the ingest cap and fail at the stat.
+        cap = _MAX_HOST_READ_BYTES if "image" in permitted else _MAX_INGEST_BYTES
+        data = await asyncio.to_thread(_read_host_bytes_bounded, host_target, s, cap)
         return _finalize(data, "", "file", s, permitted)
-    if local or gateway_file:
+    if _is_local_terminal_backend():
+        # Any path was host-readable, so a miss means the file doesn't exist.
         raise SourceNotFound(f"media file not found: '{p}'", src=s, origin="file")
     return await _resolve_container_fallback(p, ctx, s, permitted)
 
 
-def _read_host_source(candidate: str, ctx: ResolveContext, local: bool,
-                      src: str) -> tuple[Path, Optional[bytes]]:
-    """Probe and read off-loop; carry task context and check credentials before I/O."""
-    p = Path(os.path.expanduser(candidate) if local else candidate)
-    host_target = _permitted_host_read_target(p, ctx)
-    if host_target is not None and host_target.is_file():
-        _guard_credential_read(host_target, src)
-        return p, host_target.read_bytes()
-    return p, None
+def _read_host_bytes_bounded(path: Path, src: str, cap: int) -> bytes:
+    """Read a host file with ``cap`` enforced DURING the read. ``read_bytes()`` buffered the whole
+    file before ``_finalize`` checked its size. ``read(n)`` preallocates n bytes, so the first read
+    asks for the stat'd size (not the cap); when ``st_size`` under-reports (procfs-style files) the
+    rest streams in chunks and stops past ``cap``. The honest-size check reads nothing at all."""
+    size = path.stat().st_size
+    if size > cap:
+        raise SourceTooLarge("media exceeds size limit", src=src, origin="file")
+    with path.open("rb") as fh:
+        data = fh.read(size + 1)
+        if len(data) > size:
+            parts, total = [data], len(data)
+            while total <= cap and (chunk := fh.read(_HOST_READ_CHUNK)):
+                parts.append(chunk)
+                total += len(chunk)
+            if total > cap:
+                raise SourceTooLarge("media exceeds size limit", src=src, origin="file")
+            data = b"".join(parts)
+    return data
 
 
 def _guard_credential_read(host_target: Path, src: str) -> None:
@@ -137,15 +149,15 @@ def _resolve_data_url(s: str) -> tuple[bytes, str]:
         raise SourceTooLarge("data: URL exceeds size limit", src=s[:64])
     try:
         data = base64.b64decode(payload, validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise NotAnImage(f"invalid base64 in data: URL: {exc}", src=s[:64]) from exc
+    except Exception as exc:
+        raise NotAnImage(f"invalid base64 in data: URL: {exc}", src=s[:64])
     return data, declared  # real mime verified in _finalize via magic bytes
 
 
 def _http_block_reason(url: str) -> Optional[str]:
     """Block reason, or None when allowed. Refuses policy-blocked URLs BEFORE any network I/O;
     ``_download_image`` re-checks per attempt and against the final redirect target (intentional)."""
-    from tools.url_safety import is_safe_url
+    from utils.url_safety import is_safe_url
     from tools.website_policy import check_website_access
     if not is_safe_url(url):
         return "blocked: unsafe or private URL"
@@ -169,11 +181,47 @@ async def _download_to_bytes(url: str) -> bytes:
         tmp.unlink(missing_ok=True)
 
 
-def _is_local_terminal_backend(task_id: Optional[str] = None) -> bool:
-    """Resolve the same profile/session/task backend used by terminal and file tools."""
-    from tools.terminal_tool import _get_env_config, apply_task_env_overrides, resolve_task_overrides
-    config = apply_task_env_overrides(_get_env_config(), resolve_task_overrides(task_id))
-    return str(config["env_type"]).strip().lower() in ("local", "")
+def _on_disk_spelling(p: Path) -> Optional[Path]:
+    """The one file beside ``p`` whose name differs from it only invisibly (NFC/NFD, a Unicode
+    space such as the U+202F macOS puts before AM/PM in screenshot names, a curly apostrophe).
+
+    A model retyping a name it was shown emits the plain spelling and can never see why it misses.
+    ``None`` when there is no such file or several (guessing between twins would read the wrong
+    one). The caller still applies its confinement and credential-read guard to the result.
+    """
+    from tools.file_operations_common import filename_match_key
+    target = filename_match_key(p.name)
+    try:
+        matches = [c for c in p.parent.iterdir()
+                   if c.name != p.name and filename_match_key(c.name) == target and c.is_file()]
+    except OSError:
+        return None
+    return matches[0] if len(matches) == 1 else None
+
+
+def local_source_spelling(src):
+    """``src``, or the on-disk spelling of a local path that misses only by an invisible character
+    (:func:`_on_disk_spelling`). URLs, ``data:`` and non-strings pass through. For callers that
+    open model-supplied paths themselves on the local backend (video, image/video generation)."""
+    if not isinstance(src, str) or not src.strip() or _SCHEME_RE.match(src.strip()) \
+            or src.strip().startswith("data:"):
+        return src
+    p = Path(os.path.expanduser(src.strip()))
+    if p.exists():
+        return src
+    alt = _on_disk_spelling(p)
+    return str(alt) if alt is not None else src
+
+
+def _is_local_terminal_backend() -> bool:
+    """True when the terminal backend runs directly on the host (keys off ``TERMINAL_ENV``, read
+    through the per-turn terminal scope so a routed multiplex profile sees ITS backend). Never in a
+    hosted scope: a hosted agent's media lives in its sandbox whatever backend is configured."""
+    from tools.environments.sandbox_scope import hosted_scope
+    if hosted_scope() is not None:
+        return False
+    from tools.terminal_scope import terminal_env
+    return terminal_env("TERMINAL_ENV", "local").strip().lower() in ("local", "")
 
 
 # Host-side media caches: the only host paths vision may read under a non-local backend
@@ -194,15 +242,17 @@ def _permitted_host_read_target(p: Path, ctx: ResolveContext) -> Optional[Path]:
     """Host path to read, or ``None`` (caller exec-reads inside the sandbox instead).
 
     Local backend: any path. Non-local: only paths inside a media cache root (a
-    container-visible cache path is first translated back to its host mount).
+    container-visible cache path is first translated back to its host mount). Hosted scope: none —
+    the profile's media caches are not the agent's, so every path is read inside its sandbox.
     """
-    if _is_local_terminal_backend(ctx.task_id):
+    from tools.environments.sandbox_scope import hosted_scope
+    if hosted_scope() is not None:
+        return None
+    if _is_local_terminal_backend():
         try:
             return p.resolve()
         except Exception:
             return p
-    if not p.is_absolute():
-        return None
     from tools.credential_files import from_agent_visible_cache_path
     try:
         real = Path(from_agent_visible_cache_path(str(p))).resolve()
@@ -214,9 +264,11 @@ def _permitted_host_read_target(p: Path, ctx: ResolveContext) -> Optional[Path]:
 
 
 def _get_active_env(task_id: Optional[str]):
+    if not task_id:
+        return None
     try:
         from tools.terminal_tool_lifecycle import get_active_env
-        return get_active_env(task_id or "default")
+        return get_active_env(task_id)
     except Exception:
         return None
 
@@ -229,40 +281,13 @@ def _ensure_container_env(task_id: Optional[str]) -> None:
     is ``vision_analyze`` on a container-only path under a non-local backend found no active env and failed
     — until a terminal command happened to create one (issue #62825).
     """
+    if not task_id:
+        return
     try:
         from tools.terminal_tool import ensure_task_env
-        ensure_task_env(task_id or "default")
+        ensure_task_env(task_id)
     except Exception:
         pass
-
-
-async def _resolve_materialized_source(env, p: Path, src: str, permitted: tuple) -> ResolvedImage:
-    """Reuse the SSH artifact bridge; its checked transfer never changes backend/cwd."""
-    import posixpath
-    import tempfile
-    from hermes_constants import get_hermes_dir
-    from tools.vision_tools import _VISION_DOWNLOAD_TIMEOUT
-    from math import ceil
-
-    source = str(p)
-    if not source.startswith(("/", "~/")) and source != "~":
-        source = posixpath.normpath(posixpath.join(env.cwd, source))
-    cache = get_hermes_dir("cache/vision", "temp_vision_images")
-    cache.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="backend_", dir=cache) as directory:
-        destination = Path(directory) / "media"
-        try:
-            await asyncio.to_thread(
-                env.materialize_file, source, destination,
-                max_bytes=_MAX_INGEST_BYTES, timeout=max(1, ceil(_VISION_DOWNLOAD_TIMEOUT)),
-            )
-        except PermissionError as exc:
-            raise SourceUnsafe(str(exc), src=src, origin="container") from exc
-        except (ValueError, RuntimeError, OSError) as exc:
-            error = SourceTooLarge if "too large" in str(exc).lower() else SourceNotFound
-            raise error(f"could not read media from current backend: {exc}", src=src, origin="container") from exc
-        data = await asyncio.to_thread(destination.read_bytes)
-        return _finalize(data, "", "container", src, permitted)
 
 
 async def _resolve_container_fallback(
@@ -295,8 +320,6 @@ async def _resolve_container_fallback(
     )
     if translated:
         p = Path(translated)
-    if getattr(env, "supports_file_materialization", False):
-        return await _resolve_materialized_source(env, p, src, permitted)
     # Bound the read INSIDE the sandbox: head -c caps at ingest-limit+1 (+1 distinguishes "at the
     # cap" from "over") so /dev/zero can't stream unbounded base64 into host memory. The input
     # redirect avoids argv (leading-dash paths); tr -d instead of GNU-only base64 -w0 (BusyBox).
@@ -325,10 +348,11 @@ async def _resolve_container_fallback(
 def _finalize(
     data: bytes, declared_mime: str, origin: str, src: str, permitted: tuple = ("image",)
 ) -> ResolvedImage:
-    """Chokepoint: 50MB ingest cap + type check. Images by magic bytes; video (opt-in) by
-    extension + mp4 sniff — enough because every downstream consumer re-validates."""
+    """Chokepoint: size ceiling + type check. Images by magic bytes; video (opt-in) by
+    extension + mp4 sniff — enough because every downstream consumer re-validates. Each
+    reader enforces its own tighter cap first; this is the ceiling for all of them."""
     from tools.vision_tools_image_prep import _detect_image_mime_type_from_bytes
-    if len(data) > _MAX_INGEST_BYTES:
+    if len(data) > _MAX_HOST_READ_BYTES:
         raise SourceTooLarge("media exceeds size limit", src=src, origin=origin)
     sniffed = _detect_image_mime_type_from_bytes(data)
     if sniffed is not None:

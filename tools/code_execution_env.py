@@ -183,7 +183,8 @@ def _build_child_env(*, rpc_endpoint: str, rpc_token: str, tmpdir: str,
     if _runtime_path is not None:
         _pp_parts.append(_runtime_path)
     if _uses_hermes_python_environment(child_python):
-        _pp_parts.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from hermes_cli._startup_fast import project_root_str
+        _pp_parts.append(project_root_str())
     elif child_python not in _external_env_logged:
         # Surface once per interpreter so "import hermes_constants fails" is diagnosable.
         _external_env_logged.add(child_python)
@@ -313,21 +314,3 @@ def _resolve_child_cwd(mode: str, staging_dir: str, task_id: str = "") -> str:
         if candidate and os.path.isdir(candidate):
             return candidate
     return staging_dir
-
-
-def _execute_remote_internal(env, command: str, **kwargs) -> dict:
-    """Run execute_code's backend-internal command without leaking cwd.
-
-    Remote backends intentionally persist ``env.cwd`` across user-visible
-    terminal/file calls.  ``execute_code`` also needs backend commands for
-    staging files, polling RPC files, running the script from a temporary
-    sandbox, and cleanup.  Those implementation details must not become the
-    session cwd for later terminal/file tools.
-    """
-    had_cwd = hasattr(env, "cwd")
-    previous_cwd = getattr(env, "cwd", None)
-    try:
-        return env.execute(command, **kwargs)
-    finally:
-        if had_cwd:
-            env.cwd = previous_cwd

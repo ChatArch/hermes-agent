@@ -7,18 +7,18 @@ import re
 from agent.redact import (
     _SENSITIVE_QUERY_PARAMS,
     REDACTION_UNAVAILABLE,
-    SECRET_HEADER_NAME_LIST,
     _canonical_url_param_name,
     redact_sensitive_text,
 )
-from hermes_cli.diagnostic_logging import PrivateDiagnosticLogger
-
-logger = PrivateDiagnosticLogger(__name__)
+from agent.redact_headers import SECRET_HEADER_NAME_LIST
 
 _REDACTED = "[REDACTED]"
 _EMAIL_ADDRESS_RE = re.compile(
     r"(?<![A-Za-z0-9._%+-])"
-    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+    r"[A-Za-z0-9._%+-]+@"
+    # systemd template instances (user@1000.service) are not addresses; .target is a real TLD.
+    r"(?![A-Za-z0-9.-]+\.(?:service|slice|scope|socket|mount|timer)(?![A-Za-z0-9._%+-]))"
+    r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
     r"(?![A-Za-z0-9._%+-])"
 )
 
@@ -214,7 +214,6 @@ def redact_debug_support_text(value: object, *, max_chars: int | None = None) ->
         text = _redact_url_params(text)
         text = _redact_headers_and_argv(text)
         text = _EMAIL_ADDRESS_RE.sub("[REDACTED_EMAIL]", text)
-    except Exception as exc:
-        logger.warning("Support redaction failed; returning fail-closed sentinel", exc_info=exc)
+    except Exception:
         return REDACTION_UNAVAILABLE
     return text[:max_chars] if max_chars is not None else text

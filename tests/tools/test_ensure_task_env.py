@@ -24,29 +24,6 @@ def test_local_backend_is_noop(monkeypatch):
     create.assert_not_called()
 
 
-def test_session_ssh_override_beats_global_local_backend(monkeypatch):
-    """Lazy bring-up must apply section/session overrides before local no-op."""
-    monkeypatch.setenv("TERMINAL_ENV", "local")
-    task_id = "t-section-ssh"
-    tt.register_task_env_overrides(
-        task_id,
-        {
-            "env_type": "ssh",
-            "ssh_host": "example.invalid",
-            "ssh_user": "alice",
-        },
-    )
-    fake = SimpleNamespace(execute=lambda *a, **k: {"returncode": 0, "output": ""})
-    try:
-        with patch("tools.terminal_tool_backends._create_environment", return_value=fake) as create:
-            assert tt.ensure_task_env(task_id) is fake
-        assert create.call_args.kwargs["env_type"] == "ssh"
-        assert create.call_args.kwargs["ssh_config"]["host"] == "example.invalid"
-    finally:
-        tt.clear_task_env_overrides(task_id)
-        _clear(task_id)
-
-
 def test_non_local_creates_and_reuses(monkeypatch):
     """A non-local backend with no active env creates one, caches it, and a
     second call reuses the cache instead of spawning a duplicate."""

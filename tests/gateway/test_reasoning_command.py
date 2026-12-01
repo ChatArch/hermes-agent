@@ -6,7 +6,6 @@ import types
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-import hermes_yaml as yaml
 
 import gateway.run as gateway_run
 from gateway.config import Platform
@@ -32,7 +31,6 @@ def _make_runner():
     runner._ephemeral_system_prompt = ""
     runner._prefill_messages = []
     runner._reasoning_config = None
-    runner._session_reasoning_overrides = {}
     runner._show_reasoning = False
     runner._provider_routing = {}
     runner._fallback_model = None
@@ -41,7 +39,6 @@ def _make_runner():
     runner.hooks.emit = AsyncMock()
     runner.hooks.loaded_hooks = []
     runner._session_db = None
-    runner._get_or_create_gateway_honcho = lambda session_key: (None, None)
     return runner
 
 
@@ -90,64 +87,6 @@ class TestReasoningCommand:
         assert runner._reasoning_config == {"enabled": False}
         assert runner._show_reasoning is True
 
-    @pytest.mark.asyncio
-    async def test_handle_reasoning_command_updates_config_and_cache(self, tmp_path, monkeypatch):
-        hermes_home = tmp_path / "hermes"
-        hermes_home.mkdir()
-        config_path = hermes_home / "config.yaml"
-        config_path.write_text("agent:\n  reasoning_effort: medium\n", encoding="utf-8")
-
-        monkeypatch.setattr(gateway_run, "_hermes_home", hermes_home)
-
-        runner = _make_runner()
-        runner._reasoning_config = {"enabled": True, "effort": "medium"}
-
-        result = await runner._handle_reasoning_command(_make_event("/reasoning low --global"))
-
-        saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-        assert saved["agent"]["reasoning_effort"] == "low"
-        assert runner._reasoning_config == {"enabled": True, "effort": "low"}
-        assert "takes effect on next message" in result
-
-    @pytest.mark.asyncio
-    async def test_handle_reasoning_command_accepts_shared_max_effort(self, tmp_path, monkeypatch):
-        hermes_home = tmp_path / "hermes"
-        hermes_home.mkdir()
-        config_path = hermes_home / "config.yaml"
-        config_path.write_text("agent:\n  reasoning_effort: medium\n", encoding="utf-8")
-
-        monkeypatch.setattr(gateway_run, "_hermes_home", hermes_home)
-
-        runner = _make_runner()
-        runner._reasoning_config = {"enabled": True, "effort": "medium"}
-
-        result = await runner._handle_reasoning_command(_make_event("/reasoning max --global"))
-
-        saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-        assert saved["agent"]["reasoning_effort"] == "max"
-        assert runner._reasoning_config == {"enabled": True, "effort": "max"}
-        assert "saved to config" in result
-
-    @pytest.mark.asyncio
-    async def test_handle_reasoning_command_defaults_to_session_only(self, tmp_path, monkeypatch):
-        hermes_home = tmp_path / "hermes"
-        hermes_home.mkdir()
-        config_path = hermes_home / "config.yaml"
-        config_path.write_text("agent:\n  reasoning_effort: medium\n", encoding="utf-8")
-
-        monkeypatch.setattr(gateway_run, "_hermes_home", hermes_home)
-
-        runner = _make_runner()
-        event = _make_event("/reasoning high")
-        session_key = runner._session_key_for_source(event.source)
-
-        result = await runner._handle_reasoning_command(event)
-
-        saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-        assert saved["agent"]["reasoning_effort"] == "medium"
-        assert runner._session_reasoning_overrides[session_key] == {"enabled": True, "effort": "high"}
-        assert runner._reasoning_config == {"enabled": True, "effort": "high"}
-        assert "session only" in result
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("effort", ["max", "ultra"])
@@ -167,10 +106,37 @@ class TestReasoningCommand:
 
         await runner._handle_reasoning_command(event)
 
-        assert runner._session_reasoning_overrides[session_key] == {
+        assert runner._session_state(session_key).conversation.reasoning_override == {
             "enabled": True,
             "effort": effort,
         }
+
+    @pytest.mark.asyncio
+    async def test_reasoning_status_scope_follows_this_sessions_override(self, tmp_path, monkeypatch):
+        from agent.i18n import t
+
+        hermes_home = tmp_path / "hermes"
+        hermes_home.mkdir()
+        (hermes_home / "config.yaml").write_text("agent:\n  reasoning_effort: low\n", encoding="utf-8")
+        monkeypatch.setattr(gateway_run, "_hermes_home", hermes_home)
+        runner = _make_runner()
+        session_key = runner._session_key_for_source(_make_event().source)
+
+        async def status() -> str:
+            reply = await runner._handle_reasoning_command(_make_event())
+            assert reply is not None  # no adapter, so no picker: the status line comes back as text
+            return reply
+
+        # Reading the scope creates no session row, and another chat's override is not this one's.
+        assert t("gateway.reasoning.scope_global") in await status()
+        assert runner._peek_session_state(session_key) is None
+        await runner._handle_reasoning_command(_make_event("/reasoning high", chat_id="other"))
+        assert t("gateway.reasoning.scope_global") in await status()
+
+        await runner._handle_reasoning_command(_make_event("/reasoning high"))
+        assert t("gateway.reasoning.scope_session") in await status()
+        await runner._handle_reasoning_command(_make_event("/reasoning reset"))
+        assert t("gateway.reasoning.scope_global") in await status()
 
 
     def test_resolve_session_reasoning_prefers_session_override(self, tmp_path, monkeypatch):
@@ -183,7 +149,7 @@ class TestReasoningCommand:
         runner = _make_runner()
         source = _make_event("/reasoning").source
         session_key = runner._session_key_for_source(source)
-        runner._session_reasoning_overrides[session_key] = {"enabled": True, "effort": "xhigh"}
+        runner._session_state(session_key).conversation.reasoning_override = {"enabled": True, "effort": "xhigh"}
 
         assert runner._resolve_session_reasoning_config(source=source) == {"enabled": True, "effort": "xhigh"}
 

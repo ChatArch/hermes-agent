@@ -16,9 +16,7 @@ from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 
-from hermes_cli.diagnostic_logging import PrivateDiagnosticLogger
 logger = logging.getLogger(__name__)
-_relay_interaction_failure_logger = PrivateDiagnosticLogger(__name__)
 
 # Connector promptCodec.decodePromptCallback id alphabet ([A-Za-z0-9_.-], <=32).
 _PROMPT_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,32}$")
@@ -28,6 +26,16 @@ class RelayDiscordInteractionMixin:
     """Decode connector-forwarded Discord interactions into normalized inbound events."""
 
     _DISCORD_LABELS_MAX = 2048
+
+    def _capture_ingress_scope(self, event) -> None:
+        """``_capture_scope`` for a connector-delivered event, on every Relay ingress path. A
+        single-profile gateway serves the connector's profile route from its one profile, so once the
+        stamp is kept for egress (persona attribution) it is cleared before admission, command
+        dispatch or a passthrough turn. A bare adapter with no runner keeps it."""
+        self._capture_scope(event)
+        config = getattr(getattr(self._message_handler, '__self__', None), 'config', None)
+        if config is not None and not getattr(config, 'multiplex_profiles', False):
+            event.source.profile = None
 
     async def _remember_discord_labels(self, source) -> None:
         """Keep the text lane's Discord chat labels for the interaction lane: the pinned
@@ -95,10 +103,17 @@ class RelayDiscordInteractionMixin:
             if platform == "discord":
                 event = self._discord_interaction_to_event(forward)
                 if event is not None:
-                    self._capture_scope(event)
+                    self._capture_ingress_scope(event)
                     # A prompt-token component press is consumed (same gate as _on_inbound).
                     if await self._consume_prompt_response(event):
                         return
+                    if not self._interaction_admitted(event):
+                        logger.info("relay: Discord interaction from a sender not admitted here dropped")
+                        return
+                    from datetime import UTC, datetime
+                    # Retries carry one provider identity and fingerprint, just like relayed text.
+                    event.message_id = event.source.message_id
+                    event.timestamp = datetime.fromtimestamp(0, UTC)
                     src = event.source
                     src.chat_name, src.chat_topic = await self._discord_chat_labels_for(
                         str(src.scope_id or ""), src.chat_id)
@@ -113,6 +128,14 @@ class RelayDiscordInteractionMixin:
         except Exception:
             logger.warning("relay passthrough_forward handling failed", exc_info=True)
 
+    def _interaction_admitted(self, event) -> bool:
+        from gateway.approval_actor import runner_answer_policy
+        from gateway.relay.admitted_authors import interaction_admitted
+
+        # Identity first, as for a prompt press: the admin lookup reads the bot-owning profile's policy.
+        self._canonicalize(event.source)
+        return interaction_admitted(event, runner_answer_policy(event.source).admin_user_ids)
+
     def _discord_interaction_to_event(self, forward):
         """Convert a forwarded Discord interaction body to a MessageEvent, or None for
         an unusable body (a PING is answered at the edge and never forwarded). The
@@ -120,9 +143,7 @@ class RelayDiscordInteractionMixin:
         session key matches the one the follow-up capability was bound under."""
         try:
             payload = json.loads(bytes(getattr(forward, "body", b"")).decode("utf-8"))
-        except Exception as exc:
-            _relay_interaction_failure_logger.warning(
-                "Relay Discord interaction could not be decoded; ignoring unusable payload", exc_info=exc)
+        except Exception:
             return None
         if not isinstance(payload, dict):
             return None

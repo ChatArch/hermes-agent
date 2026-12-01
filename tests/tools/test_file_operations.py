@@ -327,48 +327,6 @@ class TestShellFileOpsHelpers:
         assert result == "10|def f():\n11|    return 1"
         assert "12|" not in result
 
-    def test_read_file_does_not_treat_utf8_sample_boundary_replacement_as_binary(self, mock_env):
-        """A lossy terminal sample may end with U+FFFD if head cuts a UTF-8 char."""
-        content = "标题：SSH 模式\n正文：这是正常的中文 Markdown。\n"
-
-        def side_effect(command, **kwargs):
-            if "wc -c" in command:
-                return {"output": f"{len(content.encode('utf-8'))}\n", "returncode": 0}
-            if command.startswith("head -c"):
-                return {"output": "标题：SSH 模式\n正文：这是正常的中�", "returncode": 0}
-            if command.startswith("python3 -c"):
-                return {"output": "text\n", "returncode": 0}
-            if command.startswith("sed -n"):
-                return {"output": content, "returncode": 0}
-            if command.startswith("wc -l"):
-                return {"output": "2\n", "returncode": 0}
-            return {"output": "", "returncode": 0}
-
-        mock_env.execute.side_effect = side_effect
-        ops = ShellFileOperations(mock_env)
-        result = ops.read_file("/tmp/test/中文.md")
-
-        assert result.error is None
-        assert result.is_binary is False
-        assert "1|标题：SSH 模式" in result.content
-
-    def test_read_file_still_blocks_raw_invalid_utf8_when_sample_has_replacement(self, mock_env):
-        def side_effect(command, **kwargs):
-            if "wc -c" in command:
-                return {"output": "5\n", "returncode": 0}
-            if command.startswith("head -c"):
-                return {"output": "abc�", "returncode": 0}
-            if command.startswith("python3 -c"):
-                return {"output": "binary\n", "returncode": 0}
-            return {"output": "", "returncode": 0}
-
-        mock_env.execute.side_effect = side_effect
-        ops = ShellFileOperations(mock_env)
-        result = ops.read_file("/tmp/test/bad.txt")
-
-        assert result.is_binary is True
-        assert result.error is not None
-
 
 class TestSearchPathValidation:
     """Test that search() returns an error for non-existent paths."""
@@ -619,7 +577,7 @@ class TestPatchReplacePostWriteVerification:
 
         def side_effect(command, **kwargs):
             # the byte-exact read (base64 over the transport) — both the initial read and the verify read
-            if "base64 < " in command:
+            if "base64" in command and "wc -c <" in command:
                 for path, contents in file_contents.items():
                     if path in command:
                         return {"output": _fenced_base64_reply(command, contents.encode()),
@@ -658,7 +616,7 @@ class TestPatchReplacePostWriteVerification:
             if stdin_data is not None:  # write (atomic temp-file + mv script)
                 state["content"] = stdin_data
                 return {"output": "", "returncode": 0}
-            if "base64 < " in command:  # byte-exact read
+            if "base64" in command and "wc -c <" in command:  # byte-exact read
                 call_count["read"] += 1
                 # First read (initial fetch) succeeds; second read (verify) fails
                 if call_count["read"] == 1:
@@ -835,17 +793,6 @@ class TestByteLayerBinaryDetection:
     def test_truncated_garbage_tail_after_invalid_prefix_is_binary(self, file_ops):
         # Error near the end but the prefix itself is not clean UTF-8.
         assert file_ops._is_likely_binary_bytes(b"\xff\xfe" + b"a" * 10 + b"\xe4") is True
-
-    def test_invalid_trailing_start_byte_is_binary(self, file_ops):
-        # A final FF is invalid, not an incomplete sampled UTF-8 sequence.
-        assert file_ops._is_likely_binary_bytes(b"plain text\xff") is True
-
-    def test_incomplete_tail_at_file_eof_is_binary(self, file_ops):
-        # The boundary exception applies only when more file bytes exist.
-        assert file_ops._is_likely_binary_bytes(
-            b"plain text\xe4",
-            allow_truncated_tail=False,
-        ) is True
 
     # --- transport: _sample_file_bytes ------------------------------------
 

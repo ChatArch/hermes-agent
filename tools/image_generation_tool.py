@@ -14,8 +14,6 @@ import threading
 import uuid
 from typing import Any, Dict, Optional
 
-from hermes_cli.diagnostic_logging import PrivateDiagnosticLogger
-
 # Imported lazily by _load_fal_client() (~64 ms on every CLI cold start); a test-monkeypatched
 # value short-circuits the loader.
 fal_client: Any = None
@@ -30,10 +28,11 @@ def _load_fal_client() -> Any:
     return fal_client
 
 
+from tools.context import run_async
 from tools.debug_helpers import DebugSession
 from tools.fal_common import (
-    _ManagedFalSyncClient, _extract_http_status, _managed_fal_billing_error,
-    _normalize_fal_queue_url_format, submit_managed_fal_with_rate_limit_retry,
+    _ManagedFalSyncClient, _extract_http_status, _managed_fal_billing_error, direct_fal_client,
+    _normalize_fal_queue_url_format, submit_managed_fal_with_rate_limit_retry, wait_fal_queue_result,
 )
 from tools.image_generation_catalog import (
     DEFAULT_ASPECT_RATIO, DEFAULT_MODEL, FAL_MODELS, UPSCALER_CREATIVITY, UPSCALER_DEFAULT_PROMPT,
@@ -46,7 +45,6 @@ from tools.tool_backend_helpers import (
     nous_tool_gateway_unavailable_message, read_selection, selection_error)
 
 logger = logging.getLogger(__name__)
-_creative_controls_logger = PrivateDiagnosticLogger(__name__)
 
 _debug = DebugSession("image_tools", env_var="IMAGE_TOOLS_DEBUG")
 _managed_fal_client = None
@@ -97,17 +95,17 @@ class ImageGenerationInterrupted(Exception):
 
 
 def _wait_fal_result(handler, *, poll_seconds: float = 0.5):
-    """Interrupt-aware ``handler.get()``: the SDK blocks 30-60s, hiding user interrupts.
+    """Interrupt-aware ``wait_fal_queue_result``: the wait blocks 30-60s, hiding user interrupts.
 
     The get runs on a daemon worker; the interrupt bit is polled between join slices and on
     interrupt the worker is abandoned (remote job keeps running).
     """
-    from tools.interrupt import is_interrupted
+    from tools.context import is_interrupted
     result_box: list = []
     error_box: list = []
     def _get():
         try:
-            result_box.append(handler.get())
+            result_box.append(wait_fal_queue_result(handler))
         except BaseException as exc:
             error_box.append(exc)
     worker = threading.Thread(target=_get, daemon=True, name="fal-result-wait")
@@ -128,7 +126,7 @@ def _submit_fal_request(model: str, arguments: dict[str, Any]):
     request_headers = {"x-idempotency-key": str(uuid.uuid4())}
     managed_gateway = _resolve_managed_fal_gateway()
     if managed_gateway is None:
-        return fal_client.submit(model, arguments=arguments, headers=request_headers)
+        return direct_fal_client(fal_client).submit(model, arguments=arguments, headers=request_headers)
     try:
         return submit_managed_fal_with_rate_limit_retry(
             lambda headers: _get_managed_fal_client(managed_gateway).submit(
@@ -287,11 +285,10 @@ def _upscale_image(image_url: str, original_prompt: str) -> Optional[dict[str, A
 
 
 # --- Artifact path hinting for non-local terminal backends ---
-_CONTAINER_HOME_ENVS = {"DockerEnvironment", "SingularityEnvironment", "ModalEnvironment"}
+_CONTAINER_HOME_ENVS = {"DockerEnvironment", "ModalEnvironment"}
 # No env yet: only deterministic cache roots translate side-effect free (SSH: tilde path; its
 # first sync uploads the cache file).
-_CACHE_BASE_BY_BACKEND = {"docker": "/root/.hermes", "singularity": "/root/.hermes",
-                          "modal": "/root/.hermes", "ssh": "~/.hermes"}
+_CACHE_BASE_BY_BACKEND = {"docker": "/root/.hermes", "modal": "/root/.hermes", "ssh": "~/.hermes"}
 
 
 def _looks_like_absolute_file_path(value: str) -> bool:
@@ -309,7 +306,7 @@ def _active_terminal_env(task_id: str | None):
         return None
 
 
-def _agent_cache_base_for_env(env: Any, task_id: str | None = None) -> str | None:
+def _agent_cache_base_for_env(env: Any) -> str | None:
     if env is not None:
         # Optional extension hook: an environment may expose its own agent-visible cache root.
         explicit = getattr(env, "agent_visible_cache_base", None)
@@ -325,9 +322,8 @@ def _agent_cache_base_for_env(env: Any, task_id: str | None = None) -> str | Non
             return f"{str(remote_home).rstrip('/')}/.hermes"
         if env.__class__.__name__ in _CONTAINER_HOME_ENVS:
             return "/root/.hermes"
-    from tools.terminal_tool import _get_env_config, apply_task_env_overrides, resolve_task_overrides
-    config = apply_task_env_overrides(_get_env_config(), resolve_task_overrides(task_id))
-    backend = str(config["env_type"]).strip().lower()
+    from tools.terminal_scope import terminal_env
+    backend = (terminal_env("TERMINAL_ENV") or "local").strip().lower()
     return _CACHE_BASE_BY_BACKEND.get(backend)
 
 
@@ -344,19 +340,7 @@ def _postprocess_image_generate_result(raw: str, task_id: str | None = None) -> 
     if not isinstance(image, str) or not _looks_like_absolute_file_path(image):
         return raw
     env = _active_terminal_env(task_id)
-    from tools.terminal_tool import _get_env_config, apply_task_env_overrides, resolve_task_overrides
-    config = apply_task_env_overrides(_get_env_config(), resolve_task_overrides(task_id))
-    if config["env_type"] == "ssh" and getattr(env, "_sync_manager", None) is None:
-        # SSH has no shared cache mount and does not sync Hermes state by default.
-        # Keep an explicit gateway resource instead of advertising a phantom remote file.
-        from pathlib import Path
-        resource = Path(image).absolute().as_uri()
-        payload.setdefault("host_image", image)
-        payload["image_resource"] = resource
-        payload["media_tag"] = f"MEDIA:{resource}"
-        payload.pop("agent_visible_image", None)
-        return json.dumps(payload, ensure_ascii=False)
-    cache_base = _agent_cache_base_for_env(env, task_id)
+    cache_base = _agent_cache_base_for_env(env)
     if not cache_base:
         return raw
     try:
@@ -397,6 +381,62 @@ def _format_images(images: list, should_upscale: bool, prompt: str) -> list:
     return formatted
 
 
+# The managed FAL gateway answers HTTP 413 above ~4.5 MB of request body (probed: 4.0 MB of base64
+# passes, 4.5 MB fails), so inlined sources share this budget and are downscaled to fit it.
+_FAL_INLINE_BUDGET = 3_500_000
+
+
+def _inline_local_sources(sources: list) -> list:
+    """Local paths become ``data:`` URLs through the guarded resolver (credential-read guard,
+    image sniff) on every terminal backend; URLs and ``data:`` URLs pass through untouched."""
+    from tools.image_source import ImageResolutionError, resolve_local_source_to_data_url
+    try:
+        return [run_async(resolve_local_source_to_data_url(s, None)) for s in sources]
+    except ImageResolutionError as exc:
+        raise ValueError(f"Could not read source image: {exc}") from exc
+
+
+def _fit_inline_budget(urls: list, budget: int) -> list:
+    """Downscale the ``data:`` URLs in ``urls`` until together they fit ``budget`` characters."""
+    inline = [u for u in urls if u.startswith("data:")]
+    if sum(map(len, inline)) <= budget:
+        return urls
+    share = budget // len(inline)
+    return [_shrink_data_url(u, share) if u.startswith("data:") and len(u) > share else u for u in urls]
+
+
+def _inline_fal_sources(sources: list) -> list:
+    """FAL only fetches URLs: inline local paths, then fit the managed gateway's body budget."""
+    return _fit_inline_budget(_inline_local_sources(sources), _FAL_INLINE_BUDGET)
+
+
+def _shrink_data_url(url: str, budget: int) -> str:
+    """Re-encode a ``data:`` image (JPEG unless it has alpha), shrinking the long edge until it fits."""
+    import base64
+    import io
+    from PIL import Image, ImageOps
+    try:
+        img = Image.open(io.BytesIO(base64.b64decode(url.partition(",")[2])))
+        img.load()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return url  # not a raster Pillow reads (e.g. SVG): send as-is and let FAL report it
+    img = ImageOps.exif_transpose(img)  # re-encoding drops EXIF, so bake the orientation into the pixels
+    has_alpha = "A" in img.getbands() or "transparency" in img.info  # palette PNGs carry alpha in info
+    fmt, mime = ("PNG", "image/png") if has_alpha else ("JPEG", "image/jpeg")
+    img = img.convert("RGBA") if has_alpha else img.convert("RGB")
+    side = max(img.size)
+    while True:
+        frame = img.copy()
+        frame.thumbnail((side, side))
+        buf = io.BytesIO()
+        frame.save(buf, fmt, quality=90)
+        out = f"data:{mime};base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+        if len(out) <= budget or side <= 256:
+            logger.info("Downscaled FAL source image to %s (%d bytes inline)", frame.size, len(out))
+            return out
+        side = int(side * 0.75)
+
+
 def _prepare_fal_request(model_id, meta, prompt, aspect_ratio, seed, overrides, source_images):
     """Validate inputs and return ``(endpoint, arguments)``; raises ValueError with the user-facing message."""
     if not isinstance(prompt, str) or not prompt.strip():
@@ -419,7 +459,7 @@ def _prepare_fal_request(model_id, meta, prompt, aspect_ratio, seed, overrides, 
     if source_images:
         # Clamp reference count to the model's declared cap.
         max_refs = int(meta.get("max_reference_images") or 1)
-        clamped_sources = source_images[:max_refs] if max_refs > 0 else source_images
+        clamped_sources = _inline_fal_sources(source_images[:max_refs] if max_refs > 0 else source_images)
         arguments = _build_fal_edit_payload(
             model_id, prompt, clamped_sources, aspect_lc, seed=seed, overrides=overrides)
         logger.info("Editing image with %s (%s) — %d source image(s), prompt: %s",
@@ -577,7 +617,7 @@ IMAGE_GENERATE_SCHEMA = {
     # and upscale are advertised ONLY when supported; the handler accepts them regardless
     # (replay compat + teaching errors).
     "description": (
-        "Generate images from text prompts. The active model's edit/reference "
+        "Generate or edit images with the configured model. Edit/reference "
         "capabilities are rendered at serving time."
     ),
     "parameters": {
@@ -645,8 +685,7 @@ def _declared_controls(provider, controls: Optional[dict[str, Any]]) -> Optional
         return None
     try:
         declared = (provider.capabilities() or {}).get("creative_controls") or ()
-    except Exception as exc:
-        _creative_controls_logger.warning("Creative-control metadata unavailable", exc_info=exc)
+    except Exception:
         return None
     return {name: value for name, value in controls.items() if name in declared} or None
 
@@ -763,16 +802,20 @@ def _confine_source_images(image_url, reference_image_urls, task_id, *, permitte
 
     Routes through ``tools.image_source`` (in-sandbox exec-read, media-cache host reads,
     credential guard) so generation obeys the same confinement as vision. URLs/data: pass
-    through; local backend is a no-op. Returns ``(image_url, reference_image_urls, error_json_or_None)``.
+    through; on the local backend only a path that misses by an invisible character is rewritten to
+    its on-disk spelling. Returns ``(image_url, reference_image_urls, error_json_or_None)``.
     """
-    from tools.image_source import _is_local_terminal_backend
-    if _is_local_terminal_backend(task_id):
-        return image_url, reference_image_urls, None
-    from model_tools import _run_async
+    from tools.image_source import _is_local_terminal_backend, local_source_spelling
+    if _is_local_terminal_backend():  # never in a hosted scope, whose sources are its sandbox's
+        # Providers open local paths themselves: hand them the on-disk spelling of a name the
+        # model retyped with a plain space (macOS screenshot names carry U+202F before AM/PM).
+        if isinstance(reference_image_urls, (list, tuple)):
+            reference_image_urls = [local_source_spelling(r) for r in reference_image_urls]
+        return local_source_spelling(image_url), reference_image_urls, None
     from tools.image_source import ImageResolutionError, resolve_local_source_to_data_url
 
     def resolve(ref):
-        return _run_async(resolve_local_source_to_data_url(ref, task_id, permitted=permitted))
+        return run_async(resolve_local_source_to_data_url(ref, task_id, permitted=permitted))
     try:
         if isinstance(image_url, str) and image_url.strip():
             image_url = resolve(image_url)
@@ -907,12 +950,20 @@ _IMAGE_URL_PARAM = {
     ),
 }
 
-# Creative-control vocabulary (Krea 2 today); a provider advertises the names it honors via
-# ``capabilities()["creative_controls"]`` and only those reach the schema and its ``generate()``.
+# Creative-control vocabulary (Krea 2 and Krea 3 today); a provider advertises the names it honors
+# via ``capabilities()["creative_controls"]`` and only those reach the schema and its ``generate()``.
 _CREATIVE_CONTROL_PARAMS = {
     "creativity": {
         "type": "string", "enum": ["raw", "low", "medium", "high"],
         "description": "Prompt expansion: raw (none), low, medium or high.",
+    },
+    "thinking": {
+        "type": "string", "enum": ["fast", "high"],
+        "description": "How much the model plans before generating: fast (default) or high for complex multi-step edits.",
+    },
+    "resolution": {
+        "type": "string", "enum": ["1K", "2K"],
+        "description": "Output size: 1K (default) or 2K when small text or fine detail matters.",
     },
     "intensity": {
         "type": "integer", "minimum": -100, "maximum": 100,
@@ -960,7 +1011,7 @@ def _build_dynamic_image_schema() -> dict[str, Any]:
     """Render description AND params from the active model's capabilities; args it cannot
     honor are NOT advertised (the handler still accepts them for replay compat)."""
     base_desc = (
-        "Generate high-quality images from text prompts{edit_clause}. "
+        "{lead} {edit_clause}Use this rather than calling image APIs or scripts directly. "
         "Returns the result in the `image` field — a URL or an absolute "
         "file path; reference it in your response using the current "
         "platform's file-delivery convention."
@@ -974,15 +1025,18 @@ def _build_dynamic_image_schema() -> dict[str, Any]:
     style_refs = info.get("source_image_role") == "style"
     if can_edit:
         if style_refs:
-            edit_clause = ", or copy the look of reference images passed in image_url"
+            lead = "Generate images, optionally styled on reference images, via configured model."
+            edit_clause = "Pass style references in image_url. "
             properties["prompt"] = _STYLE_PROMPT_PARAM
             properties["image_url"] = _STYLE_IMAGE_URL_PARAM
-            refs_desc = f"Up to {max_refs} more style references. URLs or absolute local paths."
+            refs_desc = "More style references. URLs or absolute local paths."
         else:
-            edit_clause = ", or edit / transform an existing image by passing image_url"
+            lead = ("Generate or edit images (with reference images) using the configured model."
+                    if max_refs > 1 else "Generate or edit images using the configured image model.")
+            edit_clause = "Pass image_url to edit / transform an existing image. "
             properties["image_url"] = _IMAGE_URL_PARAM
             refs_desc = (
-                f"Up to {max_refs} additional reference images (style, "
+                "Additional reference images (style, "
                 "character, or composition) guiding an edit. URLs or "
                 "absolute local paths."
             )
@@ -994,13 +1048,14 @@ def _build_dynamic_image_schema() -> dict[str, Any]:
                 "description": refs_desc,
             }
     else:
-        edit_clause = " (text-to-image only — the active model cannot edit existing images)"
+        lead = "Generate images from text with the configured model (it cannot edit images)."
+        edit_clause = ""
     if info.get("supports_upscale"):
         properties["upscale"] = _UPSCALE_PARAM
     for name in info.get("creative_controls") or []:
         if name in _CREATIVE_CONTROL_PARAMS:
             properties[name] = _CREATIVE_CONTROL_PARAMS[name]
-    return {"description": base_desc.format(edit_clause=edit_clause),
+    return {"description": base_desc.format(lead=lead, edit_clause=edit_clause),
             "parameters": {"type": "object", "properties": properties, "required": ["prompt"]}}
 
 
@@ -1009,4 +1064,6 @@ registry.register(
     handler=_handle_image_generate, check_fn=check_image_generation_requirements, requires_env=[],
     is_async=False,   # sync fal_client API to avoid "Event loop is closed" in gateway
     emoji="🎨", dynamic_schema_overrides=_build_dynamic_image_schema,
+    # Advertised only for providers that support them, but always read by the handler.
+    compat_args=("image_url", "reference_image_urls", "upscale", *_CREATIVE_CONTROL_PARAMS),
 )

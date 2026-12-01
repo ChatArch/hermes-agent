@@ -46,8 +46,8 @@ Fixes #
 - [ ] My commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) (`fix(scope):`, `feat(scope):`, etc.)
 - [ ] I searched for [existing PRs](https://github.com/NousResearch/hermes-agent/pulls) to make sure this isn't a duplicate
 - [ ] My PR contains **only** changes related to this fix/feature (no unrelated commits)
-- [ ] I've run `pytest tests/ -q` and all tests pass
-- [ ] `python scripts/check` passes (the blocking lint and code-health checks CI runs)
+- [ ] I've run `just test` on the tests for the code I changed, and they pass
+- [ ] `just check` passes (the blocking lint and code-health checks CI runs)
 - [ ] I've added tests for my changes (required for bug fixes, strongly encouraged for features)
 - [ ] I've tested on my platform: <!-- e.g. Ubuntu 24.04, macOS 15.2, Windows 11 -->
 
@@ -60,15 +60,6 @@ Fixes #
 - [ ] I've updated `CONTRIBUTING.md` or `AGENTS.md` if I changed architecture or workflows — or N/A
 - [ ] I've considered cross-platform impact (Windows, macOS) per the [compatibility guide](https://github.com/NousResearch/hermes-agent/blob/main/CONTRIBUTING.md#cross-platform-compatibility) — or N/A
 - [ ] I've updated tool descriptions/schemas if I changed tool behavior — or N/A
-
-## ChatArch Feature Compatibility
-
-<!-- Required for upstream syncs, relevant runtime changes and releases. Delete only for unrelated documentation changes. -->
-
-- [ ] Read `chatarch_custom/FEATURES.md` and `chatarch_custom/feature_contracts.json`.
-- [ ] Record every applicable feature ID: upstream equivalent or semantic port, exact-head test results, platform/runtime gaps and final verdict.
-- [ ] Update source/test ownership mappings when code moves, including extraction into external plugins.
-- [ ] Keep product compatibility separate from historical CI workarounds and deployment/release policy; unknown or skipped is not a pass.
 
 ## For New Skills
 

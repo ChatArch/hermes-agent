@@ -70,8 +70,7 @@ class TestBlankSlateMinimalToolsets:
         names = sorted(
             {(d.get("function") or {}).get("name") or d.get("name") for d in defs}
         )
-        assert "ssh_mode" in names
-        assert {"terminal", "process_manage", "read_file", "write_file", "search_files", "patch"} <= set(names)
+        assert {"terminal", "read_file", "write_file", "patch", "search_files"} <= set(names)
 
 
 class TestBlankSlateMinimizeConfig:
