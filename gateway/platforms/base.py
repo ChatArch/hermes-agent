@@ -1582,7 +1582,7 @@ class SendResult:
     link_fallback: bool = False  # a media URL went out as text in place of a refused upload: not delivered media
     # SEND_ERROR_KINDS member (failures only) via :func:`classify_send_error`: branch on it, not on ``error`` text.
     error_kind: Optional[str] = None
-
+    thread_id: Optional[str] = None  # Native topic identity; appended for positional compatibility.
 
 # Longest server ``retry_after`` ``_send_with_retry`` will sleep inline. Longer penalties return the
 # typed failure so the delivery ledger owns the wait (#91969: a 97-minute FloodWait slept verbatim
