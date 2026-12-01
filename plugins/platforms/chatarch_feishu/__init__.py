@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import fields
 
+from .cards import FeishuCardActionsMixin
 from .transport import FeishuTransportMixin
 
 
@@ -17,7 +18,7 @@ def extended_adapter(base: type) -> type:
     if any(not callable(getattr(base, name, None)) for name in required):
         raise RuntimeError("Feishu adapter lacks a required transport capability")
 
-    class ChatArchFeishuAdapter(FeishuTransportMixin, base):
+    class ChatArchFeishuAdapter(FeishuCardActionsMixin, FeishuTransportMixin, base):
         pass
 
     return ChatArchFeishuAdapter
