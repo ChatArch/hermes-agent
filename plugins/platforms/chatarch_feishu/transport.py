@@ -18,6 +18,10 @@ _upload_route: contextvars.ContextVar[tuple[object, str, str] | None] = contextv
 class FeishuTransportMixin:
     """Keep the installed dependency's implementation except at owned behavior seams."""
 
+    def prefers_fresh_final_streaming(self, content, metadata=None) -> bool:
+        """Use the native consumer's send-then-delete path, not an edit above later progress."""
+        return True
+
     def _finalize_send_result(self, response: Any, default_message: str) -> SendResult:
         result = super()._finalize_send_result(response, default_message)
         if result.success:

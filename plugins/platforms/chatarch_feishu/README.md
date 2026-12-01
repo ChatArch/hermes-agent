@@ -9,8 +9,9 @@ This first-party extension layers a narrow behavior difference over the installe
 - A topic send needs an explicit or recovered reply anchor. If none exists, it is refused before the SDK's parent-chat create API.
 - Uploaded topic media cannot take the dependency's legacy parent-chat fallback. The route guard is task-local, so concurrent uploads and unrelated parent-chat sends do not share it.
 - Disabling `platforms/chatarch_feishu` leaves the original official adapter in place.
+- Stream completion uses the core's fresh-final send-then-delete path: the final stays at the bottom of the same topic, including when its text matches the last preview. If the fresh send fails, native edit recovery keeps the preview rather than deleting the only visible answer.
 
-This is a partial port of `CA-FEISHU-INTERACTIONS` and `CA-MEDIA-DELIVERY`, not a declaration that all ChatArch compatibility is complete. Generic interactive-card callbacks, SSH grant callbacks, gateway thread/template commands and final-stream ordering have separate integration work and acceptance requirements.
+This is a partial port of `CA-FEISHU-INTERACTIONS` and `CA-MEDIA-DELIVERY`, not a declaration that all ChatArch compatibility is complete. Generic interactive-card callbacks, SSH grant callbacks and gateway thread/template commands have separate integration work and acceptance requirements.
 
 ## Loading and compatibility
 

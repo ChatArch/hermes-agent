@@ -122,6 +122,96 @@ def test_missing_dependency_is_not_replaced_with_a_legacy_adapter(monkeypatch):
         _extension().register(context)
 
 
+@pytest.mark.parametrize("final_text", ["A complete answer", "A complete answer with the final conclusion"])
+def test_stream_completion_is_a_fresh_bottom_reply_and_deletes_its_preview(final_text):
+    from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
+
+    async def exercise():
+        adapter = _adapter()
+        visible = asyncio.Event()
+        operations = []
+        original_send = adapter.send
+
+        async def send(chat_id, content, reply_to=None, metadata=None):
+            result = await original_send(chat_id, content, reply_to=reply_to, metadata=metadata)
+            result.message_id = f"message-{len(adapter.sent)}"
+            operations.append(("send", result.message_id, content))
+            visible.set()
+            return result
+
+        async def delete(chat_id, message_id):
+            operations.append(("delete", message_id))
+            return True
+
+        adapter.send = send
+        adapter.delete_message = delete
+        adapter.edit_message = AsyncMock(return_value=SendResult(success=True, message_id="message-1"))
+        consumer = GatewayStreamConsumer(
+            adapter, "chat", metadata={"thread_id": "topic", "reply_to_message_id": "anchor"},
+            config=StreamConsumerConfig(edit_interval=0, buffer_threshold=1, cursor=""),
+        )
+        consumer.on_delta("A complete answer")
+        task = asyncio.create_task(consumer.run())
+        try:
+            await asyncio.wait_for(visible.wait(), timeout=5)
+        finally:
+            consumer.finish(final_text)
+            await asyncio.wait_for(task, timeout=5)
+        assert operations == [
+            ("send", "message-1", "A complete answer"),
+            ("send", "message-2", final_text),
+            ("delete", "message-1"),
+        ]
+        adapter.edit_message.assert_not_called()
+        assert all(row["metadata"]["thread_id"] == "topic" for row in adapter.sent)
+        assert all(row["reply_to"] == "anchor" for row in adapter.sent)
+        assert consumer.delivered_final_matches(final_text)
+
+    asyncio.run(exercise())
+
+
+def test_failed_fresh_final_keeps_the_preview_and_uses_native_edit_fallback():
+    from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
+
+    async def exercise():
+        adapter = _adapter()
+        visible = asyncio.Event()
+        operations = []
+        original_send = adapter.send
+
+        async def send(chat_id, content, reply_to=None, metadata=None):
+            operations.append(("send", content))
+            if len(operations) > 1:
+                return SendResult(success=False, error="fixture send refused")
+            result = await original_send(chat_id, content, reply_to=reply_to, metadata=metadata)
+            visible.set()
+            return result
+
+        async def edit(**kwargs):
+            operations.append(("edit", kwargs["content"]))
+            return SendResult(success=True, message_id="sent")
+
+        adapter.send = send
+        adapter.edit_message = edit
+        adapter.delete_message = AsyncMock(return_value=True)
+        consumer = GatewayStreamConsumer(
+            adapter, "chat", metadata={"thread_id": "topic", "reply_to_message_id": "anchor"},
+            config=StreamConsumerConfig(edit_interval=0, buffer_threshold=1, cursor=""),
+        )
+        consumer.on_delta("Preview answer")
+        task = asyncio.create_task(consumer.run())
+        try:
+            await asyncio.wait_for(visible.wait(), timeout=5)
+        finally:
+            consumer.finish("Complete answer")
+            await asyncio.wait_for(task, timeout=5)
+        assert operations == [("send", "Preview answer"), ("send", "Complete answer"), ("edit", "Complete answer")]
+        adapter.delete_message.assert_not_called()
+        assert consumer.delivered_final_matches("Complete answer")
+
+    asyncio.run(exercise())
+
+
 def test_native_card_send_keeps_the_topic_and_exposes_response_identity():
     adapter = _adapter()
     result = asyncio.run(adapter.send_card("chat", {"elements": []}, metadata={"thread_id": "topic"}))
