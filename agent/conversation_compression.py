@@ -31,6 +31,7 @@ from agent.auxiliary_client import AuxiliaryExplicitCancellation
 from agent.context_compressor_summary import accepts_keyword_argument
 from agent.context_engine import CompactionProgressText, automatic_compaction_status_message, sanitize_memory_context
 from agent.conversation_compression_codex import _compress_context_via_codex_app_server
+from agent.conversation_compression_kwargs import _supported_compression_kwargs
 from agent.conversation_compression_deadline import resolve_context_compression_timeouts
 from agent.conversation_compression_scaffolding import (
     _SYNTHETIC_USER_FLAGS, _message_text, _strip_stale_todo_snapshot, _strip_stale_todo_snapshot_from_row,
@@ -1639,29 +1640,6 @@ def _compression_lock_holder(agent: Any) -> str:
     return f"pid={os.getpid()}{holder_namespace_token()}:tid={threading.get_ident()}:agent={id(agent):x}:nonce={uuid.uuid4().hex[:8]}"
 
 
-def _supported_compression_kwargs(
-    compress_fn: Any, *, current_tokens: Optional[int], focus_topic: Optional[str], force: bool,
-    memory_context: str, bypass_cooldown: bool = False,
-) -> dict:
-    """Return only compression kwargs accepted by an engine callable.
-    Inspecting first keeps older plugin signatures compatible without catching ``TypeError`` and running a
-    stateful compressor twice."""
-    candidates = {"current_tokens": current_tokens, "focus_topic": focus_topic, "force": force}
-    if bypass_cooldown:
-        candidates["bypass_cooldown"] = True
-    if memory_context:
-        candidates["memory_context"] = memory_context
-    try:
-        parameters = inspect.signature(compress_fn).parameters
-    except (TypeError, ValueError):
-        # current_tokens has always been in the ContextEngine ABC; use the oldest call
-        # shape when the callable has no inspectable signature.
-        return {"current_tokens": current_tokens}
-    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
-        return candidates
-    return {name: value for name, value in candidates.items() if name in parameters}
-
-
 class _CompressionActivityHeartbeat:
     """Refresh the agent inactivity tracker while compression blocks in an aux call."""
 
@@ -2838,13 +2816,14 @@ def _pre_compress_memory_context(agent: Any, messages: list, checkpoint_required
 
 def _resolve_compress_call(
     agent: Any, *, approx_tokens: Optional[int], focus_topic: Optional[str], force: bool, memory_context: str,
-    bypass_cooldown: bool,
+    bypass_cooldown: bool, local_fallback_only: bool = False,
 ) -> tuple[Callable[..., Any], dict[str, Any]]:
     """Bind ``compress()`` and only the kwargs its signature accepts."""
     compress_fn = agent.context_compressor.compress
     compress_kwargs = _supported_compression_kwargs(
         compress_fn, current_tokens=approx_tokens, focus_topic=focus_topic, force=force, memory_context=memory_context,
         bypass_cooldown=bypass_cooldown,
+        local_fallback_only=local_fallback_only,
     )
     if memory_context.strip() and "memory_context" not in compress_kwargs:
         engine_name = getattr(agent.context_compressor, "name", type(agent.context_compressor).__name__)
@@ -2854,6 +2833,8 @@ def _resolve_compress_call(
                 "context engine %s does not accept memory_context; continuing without provider-supplied summary context",
                 engine_name,
             )
+    if local_fallback_only and "local_fallback_only" not in compress_kwargs:
+        raise TypeError("context compressor does not support local_fallback_only")
     return compress_fn, compress_kwargs
 
 
@@ -3711,7 +3692,7 @@ def _run_summary_phase(
     agent: Any, messages: list, *, lease: _CompressionLease, in_place: bool, checkpoint_required: bool,
     approx_tokens: Optional[int], focus_topic: Optional[str], force: bool, bypass_cooldown: bool,
     commit_fence: Optional[CompressionCommitFence], hard_cancel_event: Any, system_message: str,
-    attempt: _Attempt,
+    attempt: _Attempt, local_fallback_only: bool = False,
 ) -> _SummaryPhase:
     """Adopt a grown durable parent, gather memory context and run the summarizer.
     A hard cancel restores the compressor snapshot + live list, records a stall backoff while the lease is
@@ -3742,6 +3723,7 @@ def _run_summary_phase(
         compress_fn, compress_kwargs = _resolve_compress_call(
             agent, approx_tokens=approx_tokens, focus_topic=focus_topic, force=force, memory_context=memory_context,
             bypass_cooldown=bypass_cooldown,
+            local_fallback_only=local_fallback_only,
         )
         messages_before_compression = copy.deepcopy(messages)
         _activity_heartbeat = _CompressionActivityHeartbeat(
@@ -3867,6 +3849,12 @@ def _begin_compression_attempt(
     return _Attempt(snapshot, generation, started_at, seed)
 
 
+def _check_codex_local_fallback_support(local_fallback_only: bool) -> None:
+    """Refuse local-only rescue before routing to Codex's remote compact operation."""
+    if local_fallback_only:
+        raise TypeError("codex_app_server does not support local_fallback_only")
+
+
 def _route_codex_compaction(
     agent: Any, messages: list, system_message: str, *, commit_fence: Optional[CompressionCommitFence],
     attempt: _Attempt, approx_tokens: Optional[int], task_id: str, force: bool,
@@ -3922,6 +3910,7 @@ def compress_context(
     agent: Any, messages: list, system_message: str, *, approx_tokens: Optional[int] = None,
     task_id: str = "default", focus_topic: Optional[str] = None, force: bool = False,
     bypass_cooldown: bool = False, defer_context_engine_notification: bool = False,
+    local_fallback_only: bool = False,
     commit_fence: Optional[CompressionCommitFence] = None, verbatim_tail: Optional[list] = None,
     trigger: Optional[str] = None, snapshot_is_current: Optional[Callable[[], bool]] = None,
     overflow_reason: Optional[str] = None,
@@ -3964,6 +3953,7 @@ def compress_context(
     # summary prompt to inject into. `is True`: MagicMock attributes are truthy.
     checkpoint_required = getattr(agent, "compression_checkpoint_required", False) is True
     if getattr(agent, "api_mode", None) == "codex_app_server":
+        _check_codex_local_fallback_support(local_fallback_only)
         if checkpoint_required:
             blocked = _checkpoint_blocked(
                 "codex_app_server owns the authoritative thread and does not expose a truthful pre-compaction transcript boundary"
@@ -4065,6 +4055,7 @@ def compress_context(
         agent, messages, lease=lease, in_place=in_place, checkpoint_required=checkpoint_required,
         approx_tokens=approx_tokens, focus_topic=focus_topic, force=force, bypass_cooldown=bypass_cooldown,
         commit_fence=commit_fence, hard_cancel_event=_hard_cancel_event, system_message=system_message, attempt=attempt,
+        local_fallback_only=local_fallback_only,
     )
     if phase.abort_prompt is not None:
         return phase.messages, phase.abort_prompt

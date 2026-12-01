@@ -23,6 +23,7 @@ MIN_MESSAGES = 4
 class CompressRequest:
     """Parsed ``/compress`` arguments (``extract_compress_flags`` + ``parse_partial_compress_args``)."""
     preview: bool = False
+    local_fallback_only: bool = False
     aggressive: bool = False
     partial: bool = False
     keep_last: int = 2
@@ -144,6 +145,7 @@ def compress_now(
             defer_context_engine_notification=True, **({"trigger": trigger} if trigger else {}),
             **({"task_id": task_id} if task_id != "default" else {}),
             **({"snapshot_is_current": snapshot_is_current} if snapshot_is_current is not None else {}),
+            **({"local_fallback_only": True} if request.local_fallback_only else {}),
             **({"verbatim_tail": tail_rows} if tail_rows else {}))
     except Exception:
         finalize_context_engine_compression_notification(agent, committed=False)

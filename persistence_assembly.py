@@ -35,6 +35,7 @@ __all__ = [
     "open_profile_repair",
     "open_store_admin",
     "profile_scope",
+    "sqlite_retention_support",
     "storage_health",
     "store_exists",
     "store_location",
@@ -360,3 +361,27 @@ def close_all_stores() -> int:
     from persistence.sqlite import _registry
 
     return _registry.close_all()
+
+
+def sqlite_retention_support() -> dict[str, Any]:
+    """Low-level SQLite retention hooks for offline maintenance scripts."""
+    from persistence.housekeeping.maintenance import AUTO_PRUNE_STALE_OPEN_SOURCES
+    from persistence.sqlite._state.holders import held_store_refusal, in_process_state_db_holders
+    from persistence.sqlite._state.readpool import _read_budget_for
+    from persistence.sqlite.conversation._store.core import _session_row_dict
+    from persistence.sqlite.conversation._store.messages import _row_to_message_dict
+    from persistence.sqlite.conversation._store.sql_common import _sql_session_last_active
+    from persistence.sqlite.conversation._store.write_guards import _guarded_ids
+    from persistence.sqlite.housekeeping.maintenance import _prune_where
+
+    return {
+        "AUTO_PRUNE_STALE_OPEN_SOURCES": AUTO_PRUNE_STALE_OPEN_SOURCES,
+        "prune_where": _prune_where,
+        "sql_session_last_active": _sql_session_last_active,
+        "held_store_refusal": held_store_refusal,
+        "in_process_state_db_holders": in_process_state_db_holders,
+        "read_budget_for": _read_budget_for,
+        "session_row_dict": _session_row_dict,
+        "row_to_message_dict": _row_to_message_dict,
+        "guarded_ids": _guarded_ids,
+    }

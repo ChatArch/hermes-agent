@@ -1498,7 +1498,7 @@ def compute_error_backoff(
     # ``adaptive_rate_limit_backoff`` (incl. the run_agent conftest fast-backoff fixture) intercept.
     from agent.retry_utils import (
         LIVE_RETRY_WAIT_CAP_S, RETRY_AFTER_CAP_S, adaptive_rate_limit_backoff, jittered_backoff,
-        provider_retry_after_seconds,
+        retry_after_seconds,
     )
     from hermes_cli.anon_auth import on_free_model
 
@@ -1506,7 +1506,7 @@ def compute_error_backoff(
     # 5xx responses (e.g. Cloudflare 520/524) also carry the header or a structured
     # ``retry_after`` problem-detail body field; ignoring either turns an origin
     # outage into a retry storm.
-    _retry_after = provider_retry_after_seconds(api_error)
+    _retry_after = retry_after_seconds(api_error)
     if _retry_after is not None:
         _retry_after = min(_retry_after, RETRY_AFTER_CAP_S)
     wait_time = _retry_after if _retry_after is not None else jittered_backoff(retry_count, base_delay=2.0, max_delay=60.0)
@@ -1955,8 +1955,13 @@ def route_classified_error(
             False if _is_upstream else _ra()._pool_may_recover_from_rate_limit(agent._credential_pool)
         )
         if not pool_may_recover:
-            agent._buffer_diagnostic_status(_eager_fallback_status(classified, _is_upstream, _is_transport_failure))
             reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
+            from agent.turn_fallback_backoff import wait_before_fallback  # health: allow PLC0415 -- optional backoff helper
+            interrupted = wait_before_fallback(agent, api_error, classified.reason, _retry, messages=messages,
+                conversation_history=conversation_history, api_call_count=api_call_count, reset_at=reset_at)
+            if interrupted is not None: return _verdict("return", interrupted)
+            if _retry.restart_with_redirected_messages: return _verdict("break")
+            agent._buffer_diagnostic_status(_eager_fallback_status(classified, _is_upstream, _is_transport_failure))
             if agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at):
                 return _fallback_break()
 

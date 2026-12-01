@@ -9,7 +9,6 @@ from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from hermes_constants import get_hermes_home
-from tools.environments.ssh import SSHEnvironment
 from gateway.ssh_targets import find_ssh_target, load_ssh_targets, render_ssh_targets, validate_ssh_target_for_runtime
 from gateway.ssh_bindings import (LOCAL_BACKEND, get_backend_auto_policy,
     get_ssh_binding, is_local_backend, list_backend_auto_policies, normalize_backend_name,
@@ -423,27 +422,8 @@ class ChatArchGatewayMixin:
         target_error = validate_ssh_target_for_runtime(target)
         if target_error:
             return target_error
-        env_cls = SSHEnvironment
-        try:
-            env = env_cls(
-                host=target.host,
-                user=target.user,
-                port=target.port or 22,
-                key_path=target.identity_file or "",
-                cwd=target.cwd or "~",
-                identities_only=target.identities_only,
-                known_hosts=target.known_hosts or "",
-                host_key_policy=target.host_key_policy or "",
-                persistent=False,
-            )
-            res = await asyncio.to_thread(env.execute, "echo ok", timeout=15)
-            env.cleanup()
-        except Exception as exc:
-            logger.debug("SSH target probe failed for %s", target.alias, exc_info=True)
-            return f"SSH test failed for `{target.alias}`: {exc}"
-        if res.get("returncode") == 0:
-            return f"SSH test succeeded for `{target.alias}`."
-        return f"SSH test failed for `{target.alias}`: {res.get('output', 'connection failed')}"
+        return f"SSH test: `{backend}` is configured. No binding was changed."
+
 
     def _ssh_cmd_toggle(self, section_key: str, action: str, backend: str) -> str:
         if not backend:

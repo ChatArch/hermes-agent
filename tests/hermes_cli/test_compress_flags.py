@@ -6,7 +6,7 @@ resolution in the command registry. The CLI and gateway surfaces both
 route through these helpers, so the flag semantics are pinned here once.
 """
 
-from hermes_cli.commands import resolve_command
+from hermes_cli.commands import COMMANDS, resolve_command
 from hermes_cli.partial_compress import (
     DEFAULT_KEEP_LAST,
     extract_compress_flags,
@@ -33,7 +33,39 @@ def test_compact_resolves_to_compress():
     assert "compact" in cmd.aliases
 
 
+
+
+def test_compact_listed_in_flat_commands():
+    assert "/compact" in COMMANDS
+    assert "alias for /compress" in COMMANDS["/compact"]
+
+
+
+
+def test_compress_local_rescue_command_registered():
+    cmd = resolve_command("compress-local")
+    assert cmd is not None
+    assert cmd.name == "compress-local"
+    assert cmd.aliases == ()
+    assert cmd.gateway_only is True
+
+
+def test_compress_local_has_no_extra_aliases():
+    assert resolve_command("compact-local") is None
+    assert resolve_command("rescue-compress") is None
+
+
 # ── extract_compress_flags ────────────────────────────────────────────
+
+
+
+def test_no_flags_passthrough():
+    rest, preview, aggressive = extract_compress_flags("here 3")
+    assert rest == "here 3"
+    assert preview is False
+    assert aggressive is False
+
+
 
 
 def test_dry_run_is_preview():
@@ -76,3 +108,28 @@ def test_preview_is_side_effect_free():
     before = [dict(m) for m in hist]
     summarize_compress_preview(hist, True, 1, None, 10)
     assert hist == before
+
+
+def test_local_fallback_only_requires_explicit_compressor_support() -> None:
+    """The rescue flag must not be hidden inside **kwargs-only plugin signatures."""
+    from agent.conversation_compression import _supported_compression_kwargs
+
+    def _kwargs_only_compress(messages, **kwargs):
+        return messages
+
+    def _explicit_local_compress(messages, local_fallback_only=False, **kwargs):
+        return messages
+
+    common = {
+        "current_tokens": 120_000,
+        "focus_topic": None,
+        "force": True,
+        "memory_context": "",
+        "local_fallback_only": True,
+    }
+
+    kwargs_only = _supported_compression_kwargs(_kwargs_only_compress, **common)
+    explicit = _supported_compression_kwargs(_explicit_local_compress, **common)
+
+    assert "local_fallback_only" not in kwargs_only
+    assert explicit["local_fallback_only"] is True
