@@ -36,6 +36,7 @@ class LocalGatewayCommand:
             self.category,
             aliases=self.aliases,
             gateway_only=True,
+            desktop="messaging",
             args_hint=self.args_hint,
             subcommands=self.subcommands,
             busy_policy=self.busy_policy,
