@@ -450,7 +450,7 @@ describe('desktop release contracts', () => {
       if (name !== 'publish') expect(job.permissions?.contents).not.toBe('write')
       for (const step of job.steps) {
         expect(JSON.stringify(step)).not.toContain('secrets.')
-        if (step.uses) expect(step.uses).toMatch(/@[a-f0-9]{40}$/)
+        if (step.uses && !step.uses.startsWith('./')) expect(step.uses).toMatch(/@[a-f0-9]{40}$/)
       }
     }
     expect(workflow.jobs.build.strategy['fail-fast']).toBe(false)

@@ -64,7 +64,7 @@ def _runner():
 
 
 def test_thread_command_registered_alias():
-    from hermes_cli.commands import ACTIVE_SESSION_BYPASS_COMMANDS, resolve_command
+    from hermes_cli.commands import ACTIVE_SESSION_BYPASS_COMMANDS, resolve_command, should_bypass_active_session
 
     cmd = resolve_command("thread")
     alias = resolve_command("t")
@@ -73,7 +73,7 @@ def test_thread_command_registered_alias():
     assert cmd.name == "thread"
     assert alias is cmd
     assert "thread" in ACTIVE_SESSION_BYPASS_COMMANDS
-    assert "t" in ACTIVE_SESSION_BYPASS_COMMANDS
+    assert should_bypass_active_session("t")
 
 
 @pytest.mark.asyncio

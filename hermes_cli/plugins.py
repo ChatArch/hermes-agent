@@ -606,6 +606,14 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         # load survivors in requires_plugins order (see resolve_plugin_load_order).
         winners = resolve_manifest_winners(manifests)
         to_load = {k: m for k, m in winners.items() if self._gate_manifest(m, disabled, enabled)}
+        present_ids = set(to_load.keys()) | {m.name for m in to_load.values() if m.name} | set(self._plugins.keys())
+        for k in list(to_load.keys()):
+            m = to_load[k]
+            if m.source == "bundled" and m.kind == "backend" and m.requires_plugins:
+                dep_ids = [d.get("id") for d in m.requires_plugins if isinstance(d, dict) and d.get("id")]
+                if dep_ids and not any(dep_id in present_ids for dep_id in dep_ids):
+                    logger.debug("Skipping bundled companion plugin %s (required plugin %s not enabled/installed)", k, ", ".join(dep_ids))
+                    to_load.pop(k, None)
         for lookup_key in resolve_plugin_load_order(to_load):
             manifest = to_load[lookup_key]
             self._warn_python_dependencies(manifest)

@@ -5,7 +5,7 @@
       "stable": 1829,
       "volatile": 1290
     },
-    "tool_tokens": 9717,
+    "tool_tokens": 9470,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -20,7 +20,6 @@
       "skill_manage",
       "skill_view",
       "skills_list",
-      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -37,7 +36,7 @@
       "stable": 1225,
       "volatile": 1290
     },
-    "tool_tokens": 9717,
+    "tool_tokens": 9470,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -52,7 +51,6 @@
       "skill_manage",
       "skill_view",
       "skills_list",
-      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -69,7 +67,7 @@
       "stable": 1646,
       "volatile": 1289
     },
-    "tool_tokens": 9717,
+    "tool_tokens": 9470,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -84,7 +82,6 @@
       "skill_manage",
       "skill_view",
       "skills_list",
-      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -101,7 +98,7 @@
       "stable": 2420,
       "volatile": 1286
     },
-    "tool_tokens": 9871,
+    "tool_tokens": 9623,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -116,7 +113,6 @@
       "skill_manage",
       "skill_view",
       "skills_list",
-      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -133,7 +129,7 @@
       "stable": 1225,
       "volatile": 1290
     },
-    "tool_tokens": 9717,
+    "tool_tokens": 9470,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -148,7 +144,6 @@
       "skill_manage",
       "skill_view",
       "skills_list",
-      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -165,7 +160,7 @@
       "stable": 1211,
       "volatile": 1290
     },
-    "tool_tokens": 9717,
+    "tool_tokens": 9470,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -180,7 +175,6 @@
       "skill_manage",
       "skill_view",
       "skills_list",
-      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -197,7 +191,7 @@
       "stable": 1495,
       "volatile": 1291
     },
-    "tool_tokens": 10373,
+    "tool_tokens": 10125,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -213,7 +207,6 @@
       "skill_manage",
       "skill_view",
       "skills_list",
-      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -230,7 +223,7 @@
       "stable": 1244,
       "volatile": 1291
     },
-    "tool_tokens": 9717,
+    "tool_tokens": 9470,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -245,7 +238,6 @@
       "skill_manage",
       "skill_view",
       "skills_list",
-      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",
@@ -262,7 +254,7 @@
       "stable": 1330,
       "volatile": 1291
     },
-    "tool_tokens": 9717,
+    "tool_tokens": 9470,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -277,7 +269,6 @@
       "skill_manage",
       "skill_view",
       "skills_list",
-      "ssh_mode",
       "terminal",
       "tool_call",
       "tool_describe",

@@ -395,7 +395,7 @@ def _is_remote_backend_task(task_id: str = "default") -> bool:
         config = apply_task_env_overrides(
             _get_env_config(), resolve_task_overrides(task_id)
         )
-        return config.get("env_type") != "local"
+        return config.get("env_type") == "ssh"
     except Exception:
         logger.debug("Remote backend lookup failed", exc_info=True)
         return False

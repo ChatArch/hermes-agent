@@ -974,7 +974,8 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
                 return json.dumps(_stale_write_refusal(path, blocker, _resolved), ensure_ascii=False)
             warnings = _edit_warnings([path], path_to_resolved, task_id)
             rewrite_hint = _whole_file_rewrite_hint(task_id, _resolved, content)
-            result = _get_file_ops(task_id).write_file(_file_tool_paths_for_task(path, task_id)[1], content)
+            _write_target = _file_tool_paths_for_task(path, task_id)[1] if _is_remote_backend_task(task_id) else (_resolved or path)
+            result = _get_file_ops(task_id).write_file(_write_target, content)
             result_dict = result.to_dict()
             if warnings:
                 result_dict["_warning"] = warnings[0]
@@ -1058,7 +1059,6 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
         # overlapping multi-file patches can't deadlock (every caller locks in
         # the same order). An unresolvable path is simply not locked.
         _path_to_resolved: dict[str, str] = {_p: _resolve_or_none(_p, task_id) for _p in _paths_to_check}
-        _path_to_shell = {path: _file_tool_paths_for_task(path, task_id)[1] for path in _paths_to_check}
         _path_to_entry: dict[str, str] = {_p: _resolve_or_none(_p, task_id, entry=True) for _p in _entry_paths}
         with ExitStack() as _locks:
             for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
@@ -1079,7 +1079,7 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
                 # Local backend passes the host-resolved path to preserve
                 # worktree-cwd safety. Remote backends pass the original backend
                 # path so host Path.resolve() cannot pollute SSH/container I/O.
-                _replace_target = _path_to_shell.get(path) or path
+                _replace_target = _file_tool_paths_for_task(path, task_id)[1] if _is_remote_backend_task(task_id) else (_path_to_resolved.get(path) or path)
                 result = file_ops.patch_replace(_replace_target, old_string, new_string, replace_all)
             elif mode == "patch":
                 if not patch:

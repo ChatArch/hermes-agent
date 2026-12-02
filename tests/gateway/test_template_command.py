@@ -75,7 +75,7 @@ def _adapter():
 
 
 def test_template_command_registered_for_gateway():
-    from hermes_cli.commands import ACTIVE_SESSION_BYPASS_COMMANDS, resolve_command
+    from hermes_cli.commands import ACTIVE_SESSION_BYPASS_COMMANDS, resolve_command, should_bypass_active_session
 
     cmd = resolve_command("template")
     alias = resolve_command("tpl")
@@ -87,7 +87,7 @@ def test_template_command_registered_for_gateway():
     assert cmd.args_hint == "<name|list|create|update|use> [instruction...]"
     assert set(cmd.subcommands) >= {"list", "create", "update", "use"}
     assert "template" in ACTIVE_SESSION_BYPASS_COMMANDS
-    assert "tpl" in ACTIVE_SESSION_BYPASS_COMMANDS
+    assert should_bypass_active_session("tpl")
 
 
 @pytest.mark.asyncio

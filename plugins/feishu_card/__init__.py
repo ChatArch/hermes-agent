@@ -75,4 +75,5 @@ def register(ctx):
         is_async=True,
         description="Build, preview, and send flexible Feishu/Lark interactive cards.",
         emoji="🧩",
+        default_platforms=("feishu",),
     )

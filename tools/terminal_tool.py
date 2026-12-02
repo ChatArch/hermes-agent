@@ -350,7 +350,7 @@ def evict_task_environment(task_id: str, *, environment_keys: Optional[set[str]]
     if not task_id:
         return
     if environment_keys is None:
-        keys = {task_id, _session_environment_key_from_raw(task_id)}
+        keys = {task_id, f"session:{task_id}", _qualify_task_key(f"session:{task_id}"), _session_environment_key_from_raw(task_id)}
         with _container_alias_lock:
             is_aliased_child = task_id in _container_aliases
         resolved = _resolve_container_task_id(task_id)
@@ -398,6 +398,7 @@ def register_task_env_overrides(task_id: str, overrides: dict[str, Any]):
                 task_id,
                 environment_keys={
                     _qualify_task_key(task_id),
+                    _qualify_task_key(f"session:{task_id}"),
                     _qualify_task_key(_session_environment_key_from_raw(task_id)),
                 },
             )
@@ -412,9 +413,11 @@ def register_task_env_overrides(task_id: str, overrides: dict[str, Any]):
         from tools.environments.sandbox_scope import hosted_scope
         container_id = _resolve_container_task_id(task_id)
         session_container_id = _session_environment_key_from_raw(task_id)
+        canonical_session_id = _qualify_task_key(f"session:{task_id}")
         with _env_lock:
             env = (_active_environments.get(container_id) if hosted_scope() is not None else
                    _active_environments.get(task_id) or _active_environments.get(container_id)
+                   or _active_environments.get(canonical_session_id)
                    or _active_environments.get(session_container_id))
         if env is not None and getattr(env, "cwd", None) is not None:
             sanitized = _sanitize_cwd_for_live_env(env, new_cwd)
@@ -434,6 +437,7 @@ def clear_task_env_overrides(task_id: str):
             task_id,
             environment_keys={
                 _qualify_task_key(task_id),
+                _qualify_task_key(f"session:{task_id}"),
                 _qualify_task_key(_session_environment_key_from_raw(task_id)),
             },
         )
@@ -656,7 +660,7 @@ def _resolve_container_task_id(task_id: Optional[str]) -> str:
     if not session_key:
         return _sessionless_container_key(scope.docker_profile_scoped)
     if not scope.docker_profile_scoped:
-        return _qualify_task_key(_session_environment_key_from_raw(session_key))
+        return _qualify_task_key(f"session:{session_key}")
     return _workspace_container_key(profile_container_key(_container_profile()), task_id)
 
 
@@ -729,6 +733,7 @@ def resolve_task_overrides(task_id: Optional[str]) -> dict[str, Any]:
     if selected is not None:
         return selected
     keys = [_qualify_task_key(raw), _resolve_container_task_id(raw),
+            _qualify_task_key(f"session:{raw}"),
             _qualify_task_key(_session_environment_key_from_raw(raw))]
     try:
 
@@ -739,6 +744,7 @@ def resolve_task_overrides(task_id: Optional[str]) -> dict[str, Any]:
     if current_session_key:
         keys.extend([
             _qualify_task_key(current_session_key),
+            _qualify_task_key(f"session:{current_session_key}"),
             _qualify_task_key(_session_environment_key_from_raw(current_session_key)),
         ])
 
@@ -1475,7 +1481,7 @@ def _acquire_env(plan: _ExecPlan, task_id: Optional[str]) -> Any:
     """
     _start_cleanup_thread()
     env_type, eff = plan.env_type, plan.effective_task_id
-    snapshot = plan.ssh_route_snapshot
+    snapshot = getattr(plan, "ssh_route_snapshot", None)
 
     def current_env():
         if snapshot is not None:
@@ -1587,7 +1593,7 @@ def _run_foreground(
         command=command, result=result, env=env, env_type=env_type, effective_task_id=eff,
         task_id=task_id, session_id=session_id, session_key=cwd_key, workdir=workdir,
         command_cwd=command_cwd, approval_note=approval_note,
-        route_snapshot=plan.ssh_route_snapshot,
+        route_snapshot=getattr(plan, "ssh_route_snapshot", None),
     )
 
 
@@ -1772,14 +1778,14 @@ def terminal_tool(
             # Pre-exec security checks (floors + dangerous command detection);
             # force=True means the user already confirmed.
             verdict = _run_approval_guards(command, env_type, plan.config, force=force)
-            assert_snapshot(plan.ssh_route_snapshot)
+            assert_snapshot(getattr(plan, "ssh_route_snapshot", None))
             pty_disabled = pty and _command_requires_pipe_stdin(command)
             if plan.promoted_from_foreground_timeout is not None:
                 # Promotion implies notify_on_complete; watch_patterns is a background-only flag the
                 # caller could not have meant for a foreground call, and the two are exclusive anyway.
                 background, notify_on_complete, watch_patterns = True, True, None
             if background:
-                result = run_admitted(plan.ssh_route_snapshot, env, spawn_background_process,
+                result = run_admitted(getattr(plan, "ssh_route_snapshot", None), env, spawn_background_process,
                     command=command, env=env, env_type=env_type, effective_task_id=effective_task_id,
                     task_id=task_id, session_key=session_key, cwd_key=cwd_key, workdir=workdir, cwd=cwd,
                     mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd,
@@ -1794,7 +1800,7 @@ def terminal_tool(
                 if plan.promoted_from_foreground_timeout is not None:
                     result = _with_promoted_note(result, plan.promoted_from_foreground_timeout)
                 return _metered(None if _host_local else plan, result)
-            return _metered(None if _host_local else plan, run_admitted(plan.ssh_route_snapshot, env, _run_foreground,
+            return _metered(None if _host_local else plan, run_admitted(getattr(plan, "ssh_route_snapshot", None), env, _run_foreground,
                 command, env, plan,
                 task_id=task_id, session_id=session_id, session_key=session_key, cwd_key=cwd_key,
                 workdir=workdir, approval_note=verdict.note, clear_interrupt=verdict.approved_run,

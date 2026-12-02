@@ -233,6 +233,23 @@ def _observed_turn_persist_message(run_message, override, live_text):
         return [{**first, "text": override + first["text"][len(live_text):]}, *run_message[1:]]
     return run_message
 
+def _apply_turn_backend_overrides(ctx: Any) -> None:
+    from gateway.ssh_bindings import resolve_binding_task_overrides
+    from tools.terminal_tool import clear_task_env_overrides, register_task_env_overrides
+    # Register ssh_mode before computing the agent cache signature so a cold first turn
+    # does not invalidate the cached agent on the next turn.
+    import_module("tools.ssh_mode_tool")
+    sid = getattr(ctx, "session_id", None)
+    if not sid:
+        return
+    skey = getattr(ctx, "session_key", None)
+    backend_overrides = resolve_binding_task_overrides(skey) if skey else None
+    if backend_overrides:
+        register_task_env_overrides(sid, backend_overrides)
+    else:
+        clear_task_env_overrides(sid)
+
+
 class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
     """Per-turn collaborator carrying ``GatewayRunner._run_agent_inner``'s tool-progress callbacks."""
 
@@ -1479,16 +1496,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         runner._reasoning_config = reasoning_config
         stream_consumer, stream_delta_cb, interim_cb, want_interim = self._setup_stream_consumer(platform_key)
         turn_route = runner._resolve_turn_agent_config(ctx.message, model, runtime_kwargs, tier=service_tier)
-        from gateway.ssh_bindings import resolve_binding_task_overrides
-        from tools.terminal_tool import register_task_env_overrides, clear_task_env_overrides
-        # The approval callback imports this tool later; register it before the cache signature
-        # so a cold first turn does not spuriously invalidate the next turn's agent.
-        import_module("tools.ssh_mode_tool")
-        backend_overrides = resolve_binding_task_overrides(ctx.session_key)
-        if backend_overrides:
-            register_task_env_overrides(ctx.session_id, backend_overrides)
-        else:
-            clear_task_env_overrides(ctx.session_id)
+        _apply_turn_backend_overrides(ctx)
         agent, reused_cached_agent = self._resolve_turn_agent(
             turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
         )

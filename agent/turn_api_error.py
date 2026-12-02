@@ -401,7 +401,7 @@ def settle_unrecovered_error(
         )
         if interrupted is not None:
             return _verdict("return", interrupted)
-        if _retry.restart_with_redirected_messages:
+        if getattr(_retry, "restart_with_redirected_messages", False):
             return _verdict("break")
         if agent._has_pending_fallback():
             agent._buffer_diagnostic_status(f"⚠️ Max retries ({max_retries}) exhausted — trying fallback...")
@@ -447,7 +447,7 @@ def settle_unrecovered_error(
     )
     if _interrupted is not None:
         return _verdict("return", _interrupted)
-    if _retry.restart_with_redirected_messages:
+    if getattr(_retry, "restart_with_redirected_messages", False):
         # Leave the retry loop — the caller rebuilds this iteration from the correction
         # instead of re-firing the stale request.
         return _verdict("break")

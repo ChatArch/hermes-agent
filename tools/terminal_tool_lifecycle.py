@@ -366,7 +366,7 @@ def cleanup_vm(task_id: str, *, force_remove: bool = False):
     from tools.terminal_tool import _session_environment_key_from_raw  # health: allow PLC0415 -- avoids terminal_tool cycle
 
     cleaned = set()
-    for key in {task_id, _session_environment_key_from_raw(task_id)}:
+    for key in {task_id, f"session:{task_id}", _session_environment_key_from_raw(task_id)}:
         env = _unregister_env(key)
         _clear_file_ops_cache(key)
         if env is None or id(env) in cleaned:
