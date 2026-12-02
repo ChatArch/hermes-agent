@@ -4769,6 +4769,7 @@
                 "spotify_playlists",
                 "spotify_queue",
                 "spotify_search",
+                "ssh_mode",
                 "start_chat",
                 "terminal",
                 "text_to_speech",
