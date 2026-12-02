@@ -158,7 +158,7 @@ class SSHEnvironment(BaseEnvironment):
                  identities_only: bool = True, known_hosts_path: str | Path = "",
                  host_key_policy: str = "accept-new", persistent: bool = True,
                  sync_back_on_cleanup: bool = False,
-                 sync_hermes_files: bool = False, probe_only: bool = False, sync_files: bool | None = None):
+                 sync_hermes_files: bool = True, probe_only: bool = False, sync_files: bool | None = None):
         from tools.terminal_tool_config import coerce_ssh_remote_cwd
         super().__init__(cwd=coerce_ssh_remote_cwd(cwd, "ssh"), timeout=timeout, persist_env=persistent)
         self._persistent = bool(persistent)
@@ -732,7 +732,7 @@ class SSHEnvironment(BaseEnvironment):
 
     def cleanup(self):
         self.stop_all_processes()
-        if self._sync_manager and (self._sync_back_on_cleanup or not self._sync_hermes_files):
+        if self._sync_manager:
             logger.info("SSH: syncing files from sandbox...")
             self._sync_manager.sync_back()
         for socket in self._control_sockets():

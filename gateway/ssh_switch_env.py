@@ -45,7 +45,8 @@ def retire_env(env):
 def activity_lease(env):
     """Admission and reaping share one boundary; an admitted activity owns its env."""
     with _retired_lock:
-        if getattr(env, "_hermes_ssh_lifetime", "active") not in {"active", "retired"}:
+        lifetime = getattr(env, "_hermes_ssh_lifetime", "active")
+        if isinstance(lifetime, str) and lifetime not in {"active", "retired"}:
             raise SshStateUnavailable("SSH environment already reaping or closed; execution blocked")
         _busy[id(env)] = _busy.get(id(env), 0) + 1
     try:

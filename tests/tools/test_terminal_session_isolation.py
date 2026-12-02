@@ -35,7 +35,7 @@ def teardown_function():
 
 
 def _expected_session_key(raw: str) -> str:
-    return terminal_tool._session_environment_key_from_raw(raw)
+    return f"session:{raw}"
 
 
 def _resolve_in_session(session_key: str, task_id: str | None = None) -> str:

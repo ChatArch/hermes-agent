@@ -562,11 +562,7 @@ def is_command_on_input(name: str | None) -> bool:
 # under its historical name for introspection/tests; the real bypass set is
 # every resolvable command (see should_bypass_active_session).
 ACTIVE_SESSION_BYPASS_COMMANDS: frozenset[str] = frozenset(
-    name
-    for cmd in COMMAND_REGISTRY
-    if cmd.busy_policy != "reject"
-    for name in (cmd.name, *cmd.aliases)
-)
+    cmd.name for cmd in COMMAND_REGISTRY if cmd.busy_policy != "reject")
 
 
 def is_interrupt_then_dispatch(command_name: str | None) -> bool:

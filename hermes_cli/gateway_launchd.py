@@ -156,14 +156,7 @@ def _launchctl_supervised_pid(label: str) -> int | None:
         result = None
     if result is not None and result.returncode == 0:
         return _gw()._parse_launchd_pid_from_list_output(result.stdout)
-    locator = getattr(_gw(), "_locate_launchd_gateway_service", None)
-    if not callable(locator):
-        return None
-    try:
-        _, pid = locator(label)
-        return pid
-    except (subprocess.TimeoutExpired, OSError):
-        return None
+    return None
 
 
 def _launchctl_label_supervising_process(label: str) -> bool:
@@ -959,7 +952,9 @@ def launchd_restart() -> int | None:
             return
         # Captured: an unloaded job (3/113/125) is the expected case below, which
         # prints its own ↻ line — and e.stderr feeds the update_cmd failure diagnostic.
-        _gw()._write_planned_restart_notification_marker(source="launchd", via_cli=True, hard_restart=True)
+        _marker = getattr(_gw(), "_write_planned_restart_notification_marker", None)
+        if callable(_marker):
+            _marker(source="launchd", via_cli=True, hard_restart=True)
         _gw()._wait_for_api_server_port_free()
         subprocess.run(["launchctl", "kickstart", "-k", target], check=True, timeout=90, **_gw()._CAPTURE_TEXT)
         _launchd_ok("✓ Service restarted")
