@@ -8,6 +8,8 @@ approval instead of switching silently.
 
 from __future__ import annotations
 
+import logging
+logger = logging.getLogger(__name__)
 from dataclasses import dataclass
 from typing import Any, Callable
 import threading
@@ -25,6 +27,7 @@ from gateway.ssh_bindings import (
     set_backend_auto_enabled,
 
 )
+from gateway.ssh_switch_apply import apply_backend_selection
 from gateway.ssh_targets import find_ssh_target, load_ssh_targets, validate_ssh_target_for_runtime
 from tools.registry import registry, tool_error, tool_result
 from tools.terminal_tool import check_terminal_requirements
@@ -93,6 +96,7 @@ def _await_gateway_backend_grant(session_key: str, data: dict[str, Any]) -> str 
     try:
         notify_cb(data)
     except Exception:
+        logger.debug("Gateway SSH grant notify failed", exc_info=True)
         with _grant_lock:
             queue = _gateway_grant_queues.get(session_key, [])
             if entry in queue:
@@ -214,8 +218,7 @@ def _test_backend(ctx: dict[str, str], args: dict[str, Any]) -> str:
 
 
 def _switch_to_backend(ctx: dict[str, str], backend: str, args: dict[str, Any], *, source: str) -> str:
-    from gateway.ssh_switch_apply import apply_backend_selection
-    from gateway.ssh_switch_store import SshStateUnavailable
+    from gateway.ssh_switch_store import SshStateUnavailable  # health: allow PLC0415 -- lazy tool/gateway import
 
     session_key = ctx["session_key"]
     previous = get_ssh_binding(session_key)
@@ -266,8 +269,7 @@ def _use(ctx: dict[str, str], args: dict[str, Any], task_id: str | None) -> str:
         if target_error:
             return tool_error(target_error)
         binding = get_ssh_binding(session_key)
-        from gateway.ssh_switch_apply import apply_backend_selection
-        from gateway.ssh_switch_store import SshStateUnavailable
+        from gateway.ssh_switch_store import SshStateUnavailable  # health: allow PLC0415 -- lazy tool/gateway import
         try:
             apply_backend_selection(session_key, [ctx["session_id"] or session_key], backend,
                                     targets=targets, cwd=binding.cwd if binding else None,
@@ -358,7 +360,7 @@ def _user_owned_policy_change(ctx: dict[str, str], args: dict[str, Any], enabled
 
 
 def ssh_mode_tool(args: dict[str, Any], **kw) -> str:
-    from gateway.ssh_switch_store import SshStateUnavailable
+    from gateway.ssh_switch_store import SshStateUnavailable  # health: allow PLC0415 -- lazy tool/gateway import
     try:
         return _dispatch_ssh_mode(args, **kw)
     except SshStateUnavailable as exc:

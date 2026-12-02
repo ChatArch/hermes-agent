@@ -2,12 +2,7 @@
 
 from __future__ import annotations
 
-import logging
 import os
-
-from hermes_cli.plugin_host_diagnostics import private_exc_info
-
-logger = logging.getLogger(__name__)
 
 # Embedded in every prompt so the generated file reads like a maintainer wrote it.
 _QUALITY_BAR = """\
@@ -107,18 +102,13 @@ def _resolve_session_cwd(session_key: str | None) -> str:
         recorded = get_session_cwd(key)
         if recorded and os.path.isdir(recorded):
             return recorded
-    except Exception as exc:
-        info = private_exc_info(exc)
-        if info is not None:
-            logger.warning("Session cwd lookup failed; using runtime cwd", exc_info=info)
+    except Exception:
+        pass
     try:
         from agent.runtime_cwd import resolve_agent_cwd
 
         return str(resolve_agent_cwd())
-    except Exception as exc:
-        info = private_exc_info(exc)
-        if info is not None:
-            logger.warning("Runtime cwd lookup failed; using process cwd", exc_info=info)
+    except Exception:
         return os.getcwd()
 
 
@@ -135,8 +125,16 @@ def build_init_prompt_for_cwd(cwd: str | None = None, extra: str = "",
     agents_path = os.path.join(resolved, "AGENTS.md")
     try:
         if os.path.isfile(agents_path):
-            with open(agents_path, encoding="utf-8-sig", errors="replace") as fh:
-                existing = fh.read()
+            # Same containment as startup context files: an AGENTS.md that resolves outside the project (or
+            # to a deny-listed file) is not read into the prompt; read the vetted target, not the link.
+            from pathlib import Path
+
+            from agent.prompt_builder import _project_root
+            from agent.subdirectory_hints import _resolved_hint_target
+            target = _resolved_hint_target(Path(agents_path), _project_root(Path(resolved)))
+            if target is not None:
+                with open(target, encoding="utf-8-sig", errors="replace") as fh:
+                    existing = fh.read()
     except OSError:
         existing = None
     return build_init_prompt(resolved, existing_file=existing, extra=extra)

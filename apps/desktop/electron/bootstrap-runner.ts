@@ -65,9 +65,9 @@ type ResolveHeadFn = (activeRoot: string | null | undefined) => string | null
  */
 function resolveCheckoutHead(
   activeRoot: string | null | undefined,
-  opts: { execGit?: ExecGitFn; gitBinary?: string } = {}
+  opts: { execGit?: ExecGitFn; gitBinary?: string | null } = {}
 ): string | null {
-  if (!activeRoot) {
+  if (!activeRoot || opts.gitBinary === null) {
     return null
   }
 
@@ -865,6 +865,18 @@ function openRunLog(logRoot) {
 // Public entrypoint
 // ---------------------------------------------------------------------------
 
+function verifyExistingInstallOrigin(installStamp, existingCheckout, activeRoot) {
+  if (!installStamp?.repository || !existingCheckout) {
+    return
+  }
+  const origin = execFileSync('git', ['remote', 'get-url', 'origin'], {
+    cwd: activeRoot,
+    encoding: 'utf8',
+    ...hiddenWindowsChildOptions()
+  })
+  assertInstallOrigin(installRepository(installStamp), origin)
+}
+
 async function runBootstrap(opts) {
   const {
     installStamp,
@@ -937,15 +949,7 @@ async function runBootstrap(opts) {
     }
 
     // 1. Resolve the platform installer.
-    if (installStamp?.repository && existingCheckout) {
-      const origin = execFileSync('git', ['remote', 'get-url', 'origin'], {
-        cwd: activeRoot,
-        encoding: 'utf8',
-        ...hiddenWindowsChildOptions()
-      })
-
-      assertInstallOrigin(installRepository(installStamp), origin)
-    }
+    verifyExistingInstallOrigin(installStamp, existingCheckout, activeRoot)
 
     const scriptInfo = await resolveInstallScript({ installStamp, sourceRepoRoot, hermesHome, emit, pinCommit })
     abortSignal?.throwIfAborted()

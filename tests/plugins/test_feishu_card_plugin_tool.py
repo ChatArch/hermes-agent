@@ -6,7 +6,6 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from gateway.cards import Markdown
-from gateway.config import Platform
 from plugins.feishu_card.tools import feishu_card_tool, feishu_card_tool_async
 
 
@@ -30,7 +29,7 @@ def test_feishu_card_bundled_tool_plugin_auto_loads_without_config(tmp_path, mon
     loaded = mgr._plugins["feishu_card"]
     assert loaded.enabled is True
     assert loaded.manifest.source == "bundled"
-    assert loaded.manifest.kind == "tool"
+    assert loaded.manifest.kind == "backend"
     tool = registry.get_entry("feishu_card")
     assert tool is not None
     assert tool.toolset == "messaging"
@@ -246,7 +245,7 @@ def test_feishu_card_tool_request_interaction_preflights_invalid_thread_anchor(m
             raise AssertionError("invalid thread anchor should fail before send_card")
 
     fake_gateway_run = ModuleType("gateway.run")
-    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={Platform.FEISHU: Adapter()})
+    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={"feishu": Adapter()})
     monkeypatch.setitem(sys.modules, "gateway.run", fake_gateway_run)
 
     from gateway.session_context import clear_session_vars, set_session_vars
@@ -292,7 +291,7 @@ def test_feishu_card_tool_send_uses_current_session_reply_anchor(monkeypatch):
             return SimpleNamespace(success=True, message_id="om_sent", thread_id="omt_current", error=None)
 
     fake_gateway_run = ModuleType("gateway.run")
-    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={Platform.FEISHU: Adapter()})
+    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={"feishu": Adapter()})
     monkeypatch.setitem(sys.modules, "gateway.run", fake_gateway_run)
 
     from gateway.session_context import clear_session_vars, set_session_vars
@@ -332,7 +331,7 @@ def test_feishu_card_tool_request_interaction_returns_user_button_payload(monkey
             return SimpleNamespace(success=True, message_id="om_interact", thread_id="omt_current", error=None)
 
     fake_gateway_run = ModuleType("gateway.run")
-    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={Platform.FEISHU: Adapter()})
+    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={"feishu": Adapter()})
     monkeypatch.setitem(sys.modules, "gateway.run", fake_gateway_run)
 
     from gateway.cards.actions import CardActionContext, get_card_action_registry
@@ -430,7 +429,7 @@ def test_feishu_card_tool_request_authorization_waits_for_current_session_choice
             return SimpleNamespace(success=True, message_id="om_auth", thread_id="omt_current", error=None)
 
     fake_gateway_run = ModuleType("gateway.run")
-    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={Platform.FEISHU: Adapter()})
+    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={"feishu": Adapter()})
     monkeypatch.setitem(sys.modules, "gateway.run", fake_gateway_run)
 
     from gateway.session_context import clear_session_vars, set_session_vars
@@ -490,7 +489,7 @@ def test_feishu_card_respond_action_resolves_pending_authorization_request(monke
             return SimpleNamespace(success=True, message_id="om_auth", thread_id="omt_current", error=None)
 
     fake_gateway_run = ModuleType("gateway.run")
-    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={Platform.FEISHU: Adapter()})
+    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={"feishu": Adapter()})
     monkeypatch.setitem(sys.modules, "gateway.run", fake_gateway_run)
 
     from gateway.cards.actions import CardActionContext, get_card_action_registry
@@ -564,7 +563,7 @@ def test_feishu_card_tool_send_defaults_to_current_feishu_session(monkeypatch):
             return SimpleNamespace(success=True, message_id="om_sent", thread_id="omt_sent", error=None)
 
     fake_gateway_run = ModuleType("gateway.run")
-    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={Platform.FEISHU: Adapter()})
+    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={"feishu": Adapter()})
     monkeypatch.setitem(sys.modules, "gateway.run", fake_gateway_run)
 
     from gateway.session_context import clear_session_vars, set_session_vars
@@ -615,7 +614,7 @@ def test_feishu_card_tool_send_uses_live_feishu_adapter(monkeypatch):
             return SimpleNamespace(success=True, message_id="om_sent", thread_id="omt_sent", error=None)
 
     fake_gateway_run = ModuleType("gateway.run")
-    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={Platform.FEISHU: Adapter()})
+    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={"feishu": Adapter()})
     monkeypatch.setitem(sys.modules, "gateway.run", fake_gateway_run)
 
     raw = asyncio.run(
@@ -651,7 +650,7 @@ def test_feishu_card_respond_ignores_wrong_chat_and_stale_callbacks(monkeypatch)
             return SimpleNamespace(success=True, message_id="om_interact", thread_id="omt_current", error=None)
 
     fake_gateway_run = ModuleType("gateway.run")
-    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={Platform.FEISHU: Adapter()})
+    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={"feishu": Adapter()})
     monkeypatch.setitem(sys.modules, "gateway.run", fake_gateway_run)
 
     from gateway.cards.actions import CardActionContext, get_card_action_registry
@@ -745,7 +744,7 @@ def test_feishu_card_request_interaction_rejects_duplicate_request_id(monkeypatc
             return SimpleNamespace(success=True, message_id="om_interact", thread_id="omt_current", error=None)
 
     fake_gateway_run = ModuleType("gateway.run")
-    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={Platform.FEISHU: Adapter()})
+    fake_gateway_run._gateway_runner_ref = lambda: SimpleNamespace(adapters={"feishu": Adapter()})
     monkeypatch.setitem(sys.modules, "gateway.run", fake_gateway_run)
 
     from gateway.session_context import clear_session_vars, set_session_vars

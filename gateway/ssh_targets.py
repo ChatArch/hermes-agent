@@ -6,6 +6,9 @@ not loaded implicitly; it can be parsed only by explicit import flows.
 
 from __future__ import annotations
 
+import logging
+logger = logging.getLogger(__name__)
+
 from dataclasses import dataclass
 from pathlib import Path
 import shlex
@@ -122,6 +125,7 @@ def parse_hermes_ssh_targets(config_text: str, *, source: str = "hermes") -> lis
         import hermes_yaml as yaml
         data = yaml.safe_load(config_text) or {}
     except Exception:
+        logger.debug("Failed to parse SSH targets YAML", exc_info=True)
         return []
     if not isinstance(data, dict):
         return []

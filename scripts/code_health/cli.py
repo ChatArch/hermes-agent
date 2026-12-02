@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import ast
 import json
-import os
 import subprocess
 import sys
 import time
@@ -16,7 +15,6 @@ from scripts.code_health import gitio
 from scripts.code_health.compare import compare
 from scripts.code_health.config import in_scope
 from scripts.code_health.measure import Measurer
-from scripts.code_health.official_import import reconcile_official_import
 from scripts.code_health.report import (
     apply_allows,
     format_findings,
@@ -76,7 +74,8 @@ def _parser() -> argparse.ArgumentParser:
 
 def _report(repo: Path, head: str | None) -> int:
     paths = [p for p in gitio.tracked_files(repo, head) if in_scope(p)]
-    measurer = Measurer(repo, resolve_ruff(repo), known_env=gitio.known_env_names(repo, head))
+    measurer = Measurer(repo, resolve_ruff(repo), known_env=gitio.known_env_names(repo, head),
+                        first_party=gitio.first_party_names(repo, head))
     print(summarize_tree(measurer.measure(head, paths)))
     return 0
 
@@ -86,64 +85,6 @@ def _skipped(why: str, as_json: bool) -> None:
     if as_json:
         print("[]")
     print(why, file=sys.stderr if as_json else sys.stdout)
-
-
-def _verified_official_tip(repo: Path, base: str, head: str | None) -> str | None:
-    """Use verified commit history; individual files must still match exact upstream bytes."""
-    if (os.environ.get("GITHUB_HEAD_REF") == "sync/official-20261010"
-            and gitio.git(repo, "rev-parse", "--is-shallow-repository").strip() == "true"):
-        raise RuntimeError("official sync history is shallow; fetch full ancestry before judging health")
-    candidate = gitio.commit_or_none(repo, head) if head else gitio.commit_or_none(repo, "HEAD")
-    if candidate is None and head and head == gitio.resolve_tree(repo, "HEAD"):
-        candidate = gitio.commit_or_none(repo, "HEAD")
-    if candidate is None:
-        return None
-    subjects = gitio.git(repo, "log", "--merges", "--format=%s", f"{base}..{candidate}")
-    if not any(line.startswith("Merge official Hermes main ") for line in subjects.splitlines()):
-        return None
-    from scripts.ci.official_import_authors import fork_authors
-    _, tips = fork_authors(repo, base, candidate)
-    if tips:
-        print(f"code health: verified official import parent {tips[0][:12]}", file=sys.stderr)
-    return tips[0] if tips else None
-
-
-def _matches_official_blob(repo: Path, tip: str, head: str | None, path: str) -> bool:
-    official = gitio.git(repo, "rev-parse", "--verify", f"{tip}:{path}", check=False).strip()
-    if not official:
-        return False
-    if head is not None:
-        judged = gitio.git(repo, "rev-parse", "--verify", f"{head}:{path}", check=False).strip()
-        return judged == official
-    working = repo / path
-    if working.is_symlink() or not working.is_file():
-        return False
-    proc = subprocess.run(
-        ["git", "hash-object", "--no-filters", "--stdin"], cwd=repo, input=working.read_bytes(),
-        capture_output=True, timeout=60, check=False,
-    )
-    return proc.returncode == 0 and proc.stdout.decode("ascii").strip() == official
-
-
-def _review_official_side(repo: Path, tip: str, head: str | None, ruff: list[str],
-                          fork_findings: list) -> list:
-    """Keep official-parent-to-head findings blocking; credit exact official structure only."""
-    changes = gitio.changed_files(repo, tip, head)
-    old_paths = sorted({c.old for c in changes if c.old and in_scope(c.old)})
-    new_paths = sorted({c.new for c in changes if c.new and in_scope(c.new)})
-    measurer = Measurer(repo, ruff, known_env=gitio.known_env_names(repo, tip))
-    old = measurer.measure(tip, old_paths)
-    new = measurer.measure(head, new_paths)
-    from_official = compare(old, new, changes)
-    apply_allows(from_official, new)
-    cache: dict[str, bool] = {}
-
-    def same_blob(path: str) -> bool:
-        if path not in cache:
-            cache[path] = _matches_official_blob(repo, tip, head, path)
-        return cache[path]
-
-    return reconcile_official_import(fork_findings, from_official, same_blob=same_blob, tip=tip)
 
 
 def run(repo: Path, base: str, head: str | None, as_json: bool = False,
@@ -156,9 +97,6 @@ def run(repo: Path, base: str, head: str | None, as_json: bool = False,
     if mode == "off":
         _skipped(f"code health: off (ENFORCEMENT in {_SWITCH_FILE} on {switch_rev[:12]})", as_json)
         return 0
-    # An unreachable official origin is a provenance failure, not a late error after
-    # several minutes of measurement or a reason to silently credit its contents.
-    official_tip = _verified_official_tip(repo, base, head)
     changes = gitio.changed_files(repo, base, head)
     head_paths = sorted({c.new for c in changes if c.new and in_scope(c.new)})
     base_paths = sorted({c.old for c in changes if c.old and in_scope(c.old)})
@@ -168,13 +106,12 @@ def run(repo: Path, base: str, head: str | None, as_json: bool = False,
     # Base files are measured too: a deleted .py still needs ruff on the base side.
     needs_ruff = any(p.endswith(".py") for p in (*head_paths, *base_paths))
     ruff = resolve_ruff(repo) if needs_ruff else []
-    measurer = Measurer(repo, ruff, known_env=gitio.known_env_names(repo, base))
+    measurer = Measurer(repo, ruff, known_env=gitio.known_env_names(repo, base),
+                        first_party=gitio.first_party_names(repo, base) | gitio.first_party_names(repo, head))
     base_m = measurer.measure(base, base_paths)
     head_m = measurer.measure(head, head_paths)
-    findings = compare(base_m, head_m, changes)
+    findings = compare(base_m, head_m, changes, gitio.module_moves(repo, head, changes))
     apply_allows(findings, head_m)
-    if official_tip:
-        findings = _review_official_side(repo, official_tip, head, ruff, findings)
     blocking, advisory = verdict(findings)
     failed = bool(blocking) and mode == "blocking"
     if as_json:

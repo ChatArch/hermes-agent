@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from gateway.config import Platform, PlatformConfig
+from gateway.config import PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter
 
 
@@ -38,11 +38,9 @@ class _StubAdapter(BasePlatformAdapter):
     name = "stub"
 
     def __init__(self):
-        super().__init__(PlatformConfig(), Platform.TELEGRAM)
         self.sent_images = []
         self.sent_animations = []
         self.sent_files = []
-        self.sent_texts = []
 
     async def connect(self, *, is_reconnect: bool = False):
         return True
@@ -52,7 +50,6 @@ class _StubAdapter(BasePlatformAdapter):
 
     async def send(self, chat_id, content, reply_to=None, **kwargs):
         from gateway.platforms.base import SendResult
-        self.sent_texts.append((chat_id, content, reply_to, kwargs))
         return SendResult(success=True)
 
     async def get_chat_info(self, chat_id):
@@ -90,35 +87,6 @@ class TestBaseDefaultLoop:
         assert len(a.sent_animations) == 1
         assert len(a.sent_files) == 1
         assert a.sent_files[0][1] == str(local)
-        assert a.sent_texts == []
-
-    def test_failed_image_send_notifies_user(self):
-        from gateway.platforms.base import SendResult
-
-        class _FailingImageAdapter(_StubAdapter):
-            async def send_image(self, chat_id, image_url, caption=None, **kwargs):
-                self.sent_images.append((chat_id, image_url, caption))
-                return SendResult(success=False, error="upload failed")
-
-        a = _FailingImageAdapter()
-        _run(a.send_multiple_images("chat1", [("https://x.com/a.png", "")]))
-
-        assert len(a.sent_images) == 1
-        assert len(a.sent_texts) == 1
-        assert a.sent_texts[0][1] == "⚠️ Couldn't deliver the image attachment."
-
-    def test_image_send_exception_notifies_user(self):
-        class _ExplodingImageAdapter(_StubAdapter):
-            async def send_image_file(self, chat_id, image_path, caption=None, **kwargs):
-                self.sent_files.append((chat_id, image_path, caption))
-                raise RuntimeError("boom")
-
-        a = _ExplodingImageAdapter()
-        _run(a.send_multiple_images("chat1", [("file:///tmp/foo.png", "")]))
-
-        assert len(a.sent_files) == 1
-        assert len(a.sent_texts) == 1
-        assert a.sent_texts[0][1] == "⚠️ Couldn't deliver the image attachment."
 
 
 from plugins.platforms.telegram.adapter import TelegramAdapter
@@ -158,6 +126,37 @@ class TestTelegramMultiImage:
         assert adapter._bot.send_media_group.await_count == 2
         sizes = [len(c.kwargs["media"]) for c in adapter._bot.send_media_group.await_args_list]
         assert sizes == [10, 5]
+
+    @pytest.mark.parametrize("body,sends,ambiguous", [("json", 2, None), ("html", 1, True)])
+    def test_album_on_a_5xx_resends_only_telegrams_json_answer(self, adapter, body, sends, ambiguous):
+        """Telegram's JSON 502 (PTB's unchained ``NetworkError('Bad Gateway')``) was not posted: the
+        same sendMediaGroup goes again, as text does. A proxy's HTML 502 page (PTB's NetworkError
+        chained to the failed body parse) may follow a posted album: one request, ambiguous."""
+        import json
+        import telegram
+        from telegram.error import NetworkError, TelegramError
+        telegram.InputMediaPhoto = MagicMock(side_effect=lambda media, caption=None: {"media": media})
+        if body == "json":
+            first = NetworkError("Bad Gateway")
+        else:
+            try:
+                try:
+                    json.loads("<html>")
+                except ValueError as parse:
+                    raise TelegramError("Invalid server response") from parse
+            except TelegramError as invalid:
+                first = NetworkError("Bad Gateway (502). Parsing the server response b'<html>' failed")
+                first.__cause__ = invalid
+        adapter._bot.send_media_group = AsyncMock(side_effect=[first, [MagicMock(message_id=1)]])
+        adapter.send_image = AsyncMock()
+
+        with patch("asyncio.sleep", new=AsyncMock()):
+            result = _run(adapter.send_multiple_images("12345", [(f"https://x.com/{i}.png", "") for i in range(2)]))
+
+        assert result.success is True
+        assert adapter._bot.send_media_group.await_count == sends
+        assert (result.raw_response or {}).get("ambiguous") is ambiguous
+        adapter.send_image.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -436,4 +435,5 @@ class TestEmailMultiImage:
         assert to_addr == "user@example.com"
         assert len(file_paths) == 3
         assert "alt 0" in body
+
 

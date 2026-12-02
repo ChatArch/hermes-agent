@@ -24,9 +24,8 @@ import ast
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Set
-from hermes_cli.diagnostic_logging import PrivateDiagnosticLogger
 
-logger = PrivateDiagnosticLogger(__name__)
+from hermes_agent.compat.paths import current_module
 
 VERDICT_HOST = "host"
 VERDICT_IN_PROCESS = "in_process"
@@ -34,15 +33,17 @@ VERDICT_PORTABLE = "portable"
 
 # Top-level packages that are Hermes's own process state when imported by a plugin.
 HERMES_PACKAGES: frozenset = frozenset({
-    "agent", "tools", "hermes_cli", "gateway", "cron", "providers", "plugins", "tui_gateway",
+    "agent", "tools", "browser", "speech", "hermes_cli", "gateway", "cron", "providers", "plugins", "tui_gateway",
     "acp_adapter", "run_agent", "cli", "model_tools", "toolsets", "hermes_state", "hermes_constants",
-    "hermes_logging", "hermes_time", "utils", "registration_lifecycle", "hermes_platform",
+    "hermes_logging", "hermes_time", "utils", "registration_lifecycle", "hermes_platform", "hermes_agent",
 })
 # ``<module>.<callable>`` that mutate a Hermes-process registry when called from plugin code.
 _DIRECT_REGISTRY_CALLS: frozenset = frozenset({
     ("tools.registry", "register"), ("tools.registry", "deregister"),
     ("gateway.platform_registry", "register"), ("providers", "register_provider"),
 })
+_DIRECT_REGISTRY_CALLS |= {(current_module(mod), attr) for mod, attr in _DIRECT_REGISTRY_CALLS}
+_PROVIDERS_MODULES = {"providers", current_module("providers")}
 _MANIFEST_KIND_REASONS: dict[str, str] = {
     "platform": "kind 'platform': gateway platform adapters run in the Hermes process",
 }
@@ -167,7 +168,7 @@ class _SourceVisitor(ast.NodeVisitor):
         if not target:
             return
         module, _, attr = target.rpartition(".")
-        if self.model_provider and (module, attr) == ("providers", "register_provider"):
+        if self.model_provider and attr == "register_provider" and module in _PROVIDERS_MODULES:
             return
         if (module, attr) in _DIRECT_REGISTRY_CALLS or (
                 module.endswith("_registry") and attr in {"register", "register_provider"}):
@@ -231,7 +232,6 @@ def _read_manifest(plugin_dir: Path) -> dict[str, Any]:
                 import hermes_yaml as yaml
                 data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
                 return data if isinstance(data, dict) else {}
-            except Exception as exc:
-                logger.warning("Plugin audit manifest unreadable; retaining empty metadata fallback", exc_info=exc)
+            except Exception:
                 return {}
     return {}

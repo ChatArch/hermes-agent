@@ -69,8 +69,15 @@ def _disable_isolation(monkeypatch):
 
 
 class TestSessionIsolationKeying:
-    def test_persistent_true_keeps_shared_default(self, monkeypatch):
+    def test_persistent_true_keeps_shared_default(self, monkeypatch, tmp_path):
         _disable_isolation(monkeypatch)
+        # The default profile's home stays on the shared "default" key (a named-profile
+        # home would take the profile path, so run from a real default root).
+        import hermes_constants
+
+        root = hermes_constants._get_platform_default_hermes_home()  # conftest's per-test native root
+        root.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("HERMES_HOME", str(root))
         assert terminal_tool._resolve_container_task_id("tui:sess-1") == "default"
 
     def test_persistent_false_keys_by_session(self, monkeypatch):
@@ -114,33 +121,6 @@ class TestSessionIsolationKeying:
         _enable_isolation(monkeypatch)
         terminal_tool.register_container_alias("subagent-2", None)
         assert terminal_tool._resolve_container_task_id("subagent-2") == "default"
-
-    def test_clearing_child_override_does_not_evict_parent_alias(
-        self, monkeypatch
-    ):
-        """A child owns its isolated override, not the borrowed parent env."""
-        _enable_isolation(monkeypatch)
-        child = "subagent-override"
-        parent = "tui:sess-a"
-        parent_env = object()
-        child_env = object()
-        terminal_tool.register_container_alias(child, parent)
-        terminal_tool.register_task_env_overrides(
-            child,
-            {"env_type": "ssh", "ssh_host": "example.invalid"},
-        )
-        with terminal_tool._env_lock:
-            terminal_tool._active_environments[parent] = parent_env
-            terminal_tool._active_environments[child] = child_env
-
-        try:
-            terminal_tool.clear_task_env_overrides(child)
-            assert terminal_tool._active_environments.get(parent) is parent_env
-            assert child not in terminal_tool._active_environments
-        finally:
-            with terminal_tool._env_lock:
-                terminal_tool._active_environments.pop(parent, None)
-                terminal_tool._active_environments.pop(child, None)
 
     def test_nested_alias_chain_resolves(self, monkeypatch):
         """Orchestrator child spawning its own worker: chain to the root session."""

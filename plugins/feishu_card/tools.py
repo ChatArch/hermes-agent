@@ -569,6 +569,15 @@ def _metadata_for_current_session(thread_id: str, message_id: str = "") -> dict[
     return metadata or None
 
 
+def _find_feishu_adapter(adapters_map: Any) -> Any:
+    if not isinstance(adapters_map, dict):
+        return None
+    for key, value in adapters_map.items():
+        if str(getattr(key, "value", key) or "").strip().lower() == "feishu":
+            return value
+    return None
+
+
 async def _send_rendered_card(
     *,
     chat_id: str,
@@ -577,13 +586,21 @@ async def _send_rendered_card(
     reply_to: str | None = None,
     reply_to_message_id: str = "",
 ) -> Any:
-    from gateway.config import Platform
     from gateway.run import _gateway_runner_ref
 
     runner = _gateway_runner_ref()
     adapter = None
     if runner is not None:
-        adapter = getattr(runner, "adapters", {}).get(Platform.FEISHU)
+        profile_name = ""
+        try:
+            from gateway.session_context import get_session_env
+            profile_name = get_session_env("HERMES_PROFILE_NAME", "").strip()
+        except ImportError:
+            profile_name = ""
+        if profile_name:
+            adapter = _find_feishu_adapter(getattr(runner, "_profile_adapters", {}).get(profile_name))
+        if adapter is None:
+            adapter = _find_feishu_adapter(getattr(runner, "adapters", None))
     if adapter is None:
         raise RuntimeError("No live Feishu adapter is available")
     send_card = getattr(adapter, "send_card", None)

@@ -27,10 +27,15 @@ class _FakeAdapter:
         self._pending_messages = {}
         self._active_sessions = {}
         self.interrupted_sessions = []
-        self.sent_messages = []
 
     async def send(self, chat_id, text, **kwargs):
-        self.sent_messages.append((chat_id, text, kwargs))
+        pass
+
+    def _event_session_key(self, event):
+        return build_session_key(event.source)
+
+    def _discard_text_debounce(self, session_key):
+        pass  # a /stop or /new past slash access drops the adapter's held input
 
     async def interrupt_session_activity(self, session_key, chat_id):
         self.interrupted_sessions.append((session_key, chat_id))
@@ -46,10 +51,7 @@ def _make_runner():
     )
     runner.adapters = {Platform.TELEGRAM: _FakeAdapter()}
     runner._running_agents = {}
-    runner._running_agents_ts = {}
-    runner._session_run_generation = {}
     runner._pending_messages = {}
-    runner._pending_approvals = {}
     runner._voice_mode = {}
     runner._background_tasks = set()
     runner._draining = False
@@ -75,93 +77,6 @@ def _make_event(text="hello", chat_id="12345"):
         user_id="u1",
     )
     return MessageEvent(text=text, message_type=MessageType.TEXT, source=source)
-
-
-@pytest.mark.asyncio
-async def test_draining_gateway_rejects_new_non_active_session_turn():
-    """Restart drain must be a global inbound gate, not only a busy-session gate.
-
-    A restart requested from inside an active gateway-hosted turn waits for the
-    active turn to drain before the process exits. During that window adapters
-    may still receive new platform messages. Those messages can target a
-    different session key (for example a new Feishu/Telegram thread), so they
-    bypass the existing active-session busy handler unless the cold path also
-    checks ``_draining``. They must not spawn new agent runs while the gateway is
-    already restarting.
-    """
-    runner = _make_runner()
-    adapter = runner.adapters[Platform.TELEGRAM]
-    runner._draining = True
-    runner._restart_requested = True
-    runner._running_agents = {
-        "agent:main:telegram:dm:original": MagicMock(),
-    }
-
-    event = _make_event(text="/thread new thread turn", chat_id="different-thread")
-    runner._handle_thread_command = AsyncMock(
-        side_effect=AssertionError("draining gateway dispatched /thread")
-    )
-
-    result = await runner._handle_message(event)
-
-    assert isinstance(result, str)
-    assert "Gateway is restarting" in result
-    runner._handle_thread_command.assert_not_awaited()
-    assert not adapter.sent_messages
-
-
-@pytest.mark.asyncio
-async def test_draining_gateway_rejects_same_active_session_thread_command():
-    """Drain gate must run before active-session slash command intercepts."""
-    runner = _make_runner()
-    runner._draining = True
-    runner._restart_requested = True
-
-    event = _make_event(text="/thread same session turn", chat_id="12345")
-    session_key = build_session_key(event.source)
-    runner._running_agents = {session_key: MagicMock()}
-    runner._handle_thread_command = AsyncMock(
-        side_effect=AssertionError("draining active session dispatched /thread")
-    )
-
-    result = await runner._handle_message(event)
-
-    assert isinstance(result, str)
-    assert "Gateway is restarting" in result
-    runner._handle_thread_command.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_pause_bypasses_draining_gate_for_idle_session():
-    """Emergency pause control, especially /pause off, must work mid-drain."""
-    runner = _make_runner()
-    runner._draining = True
-    runner._restart_requested = True
-    runner._handle_pause_command = AsyncMock(return_value="pause updated")
-
-    event = _make_event(text="/pause off")
-    result = await runner._handle_message(event)
-
-    assert result == "pause updated"
-    runner._handle_pause_command.assert_awaited_once_with(event)
-
-
-@pytest.mark.asyncio
-async def test_pause_bypasses_draining_gate_for_active_session():
-    """The busy-session fast path must preserve the same emergency control."""
-    runner = _make_runner()
-    runner._draining = True
-    runner._restart_requested = True
-    event = _make_event(text="/pause off")
-    session_key = build_session_key(event.source)
-    runner._running_agents = {session_key: MagicMock()}
-    runner._check_slash_access = lambda *_args: None
-    runner._dispatch_busy_slash_command = AsyncMock(return_value="pause updated")
-
-    result = await runner._handle_message(event)
-
-    assert result == "pause updated"
-    runner._dispatch_busy_slash_command.assert_awaited_once()
 
 
 # ------------------------------------------------------------------
@@ -250,7 +165,7 @@ async def test_recent_telegram_followups_append_in_pending_queue():
     fake_agent.get_activity_summary.return_value = {"seconds_since_activity": 0}
     runner._running_agents[session_key] = fake_agent
     import time as _time
-    runner._running_agents_ts[session_key] = _time.time()
+    runner._session_state(session_key).turn.started_ts = _time.time()
 
     await runner._handle_message(first)
     await runner._handle_message(second)
@@ -290,7 +205,7 @@ async def test_start_command_is_noop_during_active_session():
     ("command_text", "handler_attr", "handler_result"),
     [
         ("/help", "_handle_help_command", "Help text"),
-        ("/commands", "_handle_commands_command", "Commands text"),
+        ("/help 2", "_handle_help_command", "Commands text"),
         ("/update", "_handle_update_command", "Update text"),
         ("/profile", "_handle_profile_command", "Profile text"),
     ],

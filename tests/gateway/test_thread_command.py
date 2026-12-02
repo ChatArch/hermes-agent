@@ -12,7 +12,7 @@ from gateway.session import SessionSource, build_session_key
 
 def _source(*, thread_id=None):
     return SessionSource(
-        platform=Platform.FEISHU,
+        platform=(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")),
         chat_id="oc_chat",
         chat_name="Feishu Chat",
         chat_type="group",
@@ -36,7 +36,7 @@ def _runner():
 
     runner = object.__new__(GatewayRunner)
     runner.config = GatewayConfig(
-        platforms={Platform.FEISHU: PlatformConfig(enabled=True, token="***")}
+        platforms={(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): PlatformConfig(enabled=True, token="***")}
     )
     runner.adapters = {}
     runner._running_agents = {}
@@ -64,7 +64,7 @@ def _runner():
 
 
 def test_thread_command_registered_alias():
-    from hermes_cli.commands import ACTIVE_SESSION_BYPASS_COMMANDS, resolve_command
+    from hermes_cli.commands import ACTIVE_SESSION_BYPASS_COMMANDS, resolve_command, should_bypass_active_session
 
     cmd = resolve_command("thread")
     alias = resolve_command("t")
@@ -73,7 +73,7 @@ def test_thread_command_registered_alias():
     assert cmd.name == "thread"
     assert alias is cmd
     assert "thread" in ACTIVE_SESSION_BYPASS_COMMANDS
-    assert "t" in ACTIVE_SESSION_BYPASS_COMMANDS
+    assert should_bypass_active_session("t")
 
 
 @pytest.mark.asyncio
@@ -86,7 +86,7 @@ async def test_thread_command_in_normal_feishu_chat_creates_thread_and_runs_prom
     adapter.edit_message = AsyncMock(return_value=SendResult(success=True, message_id="om_seed"))
     adapter.delete_message = AsyncMock(return_value=True)
     adapter.release_retargeted_session_guard = MagicMock(return_value=True)
-    runner.adapters = {Platform.FEISHU: adapter}
+    runner.adapters = {(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): adapter}
     event = _event("/thread summarize this")
 
     result = await runner._handle_thread_command(event)

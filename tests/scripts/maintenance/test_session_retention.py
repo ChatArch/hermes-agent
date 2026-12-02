@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import closing, redirect_stdout
 from datetime import UTC, datetime
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -93,7 +94,8 @@ def _seed_history(home, now, eligible, protected):
                 "WHERE session_id='raw-old' AND role='assistant'", (b"raw-display-identity", b"\x00\xffopaque"))
             connection.execute(
                 "UPDATE messages SET retention_payload=? WHERE session_id='changed-old'", (b"original",))
-            tools_hash = db._store_system_prompt(connection, "shared tool definitions")
+            tools_hash = hashlib.sha256(b"shared tool definitions").hexdigest()
+            connection.execute("INSERT OR IGNORE INTO system_prompts(hash, prompt) VALUES (?, ?)", (tools_hash, "shared tool definitions"))
             connection.execute("UPDATE sessions SET tool_names=? WHERE id='raw-old'", (tools_hash,))
             connection.execute(
                 "INSERT INTO session_turn_leases VALUES ('lease','fixture',?,?)", (now, now + 600))
@@ -105,7 +107,12 @@ def _seed_history(home, now, eligible, protected):
             connection.execute(
                 "INSERT INTO session_model_usage(session_id,model,task,input_tokens,actual_cost_usd) "
                 "VALUES ('raw-old','fixture-model','main',123,0.25)")
-        db._execute_write(prepare)
+        conn = sqlite3.connect(str(home / "state.db"), timeout=30.0)
+        try:
+            prepare(conn)
+            conn.commit()
+        finally:
+            conn.close()
     finally:
         db.close()
 

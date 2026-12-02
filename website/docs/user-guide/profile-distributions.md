@@ -144,7 +144,7 @@ That's the whole manifest. Every field except `name` has a sensible default.
 ### Step 3 — Create a `.gitignore` before the first commit
 
 :::warning
-Do this **before** running `git init` or `git add`. If you have already chatted with the profile, run setup, or otherwise used it, the directory now contains files you must not ship: `.env`, `auth.json`, `memories/`, `sessions/`, `state.db*`, `logs/`, and more.
+Do this **before** running `git init` or `git add`. If you have already chatted with the profile, run setup, or otherwise used it, the directory now contains files you must not ship: `.env`, `auth.json`, `memories/`, `sessions/`, `state.db*`, `logs/`, and more. 
 :::
 
 Create `~/.hermes/profiles/research-bot/.gitignore` with at minimum:
@@ -214,6 +214,8 @@ This mirrors the [hard-excluded paths](#whats-not-in-a-distribution-ever) that t
 
 For cron, commit only `cron/jobs.json`. Hermes treats every other entry under `cron/` as runtime state (locks, ledgers, output, suggestions, and future scheduler sidecars) and never installs or replaces it from a distribution. Root-level hidden entries under `skills/` are likewise local Hermes bookkeeping; hidden files inside an authored skill directory remain part of that skill.
 
+A shipped job can pin its own `timezone` (for example a 09:00 `America/New_York` market update that every installer gets at the same instant) while the others follow each user's profile timezone. See [Pinned and local-time jobs in a shipped profile](./features/cron.md#pinned-and-local-time-jobs-in-a-shipped-profile).
+
 ### Step 4 — Push to a git repo
 
 ```bash
@@ -229,7 +231,7 @@ git push -u origin main --tags
 The repo is now a distribution. Anyone with access can install it.
 
 :::note
-The installer will additionally strip the [hard-excluded paths](#whats-not-in-a-distribution-ever) even if an author somehow ships them — but that only protects installers, not the author.
+The installer will additionally strip the [hard-excluded paths](#whats-not-in-a-distribution-ever) even if an author somehow ships them — but that only protects installers, not the author. 
 :::
 
 ### Step 5 — Tag versioned releases

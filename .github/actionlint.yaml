@@ -3,8 +3,21 @@
 # the real findings, unless this file declares it.
 self-hosted-runner:
   labels:
-    - ubuntu-latest-96-core
-    - ubuntu-latest-32-core
-    - ubuntu-latest-32-arm-core
-    - windows-latest-32-core
-    - windows-latest-32-arm-core
+    - ubuntu-24.04
+    - ubuntu-24.04
+    - ubuntu-24.04-arm
+    - windows-2025
+    - windows-2025
+    - macos-latest
+    - macos-latest
+    - macos-15
+    - macos-15
+    - ubuntu-24.04
+    - windows-2025
+    - ubuntu-24.04
+    - windows-2025
+    - ubuntu-24.04
+    - ubuntu-24.04-arm
+    - windows-2025
+    # GitHub larger runners still used by matrices not yet migrated.
+    - windows-11-arm

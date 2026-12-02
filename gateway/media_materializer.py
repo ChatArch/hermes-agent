@@ -16,6 +16,13 @@ from urllib.parse import unquote, urlsplit
 logger = logging.getLogger(__name__)
 
 _ENV_UNSET = object()
+MEDIA_RESOURCE_URI_RE = re.compile(
+    r'''[`"']?MEDIA:\s*[`"']?'''
+    r'''(?P<uri>(?:file|ssh)://[^\s\n`"',;\)\]}]+)'''
+    r'''(?=[\s`"',;:\)\]}]|$)[`"']?''',
+    re.IGNORECASE,
+)
+
 _MAX_REMOTE_MEDIA_REFS = 10
 
 
@@ -212,7 +219,6 @@ def _media_spans(response: str):
     from gateway.platforms.base import (
         BasePlatformAdapter,
         MEDIA_EXTENSIONLESS_TAG_RE,
-        MEDIA_RESOURCE_URI_RE,
         MEDIA_TAG_CLEANUP_RE,
     )
 
@@ -238,6 +244,112 @@ def _media_spans(response: str):
     return spans
 
 
+def _resolve_effective_max_bytes(max_bytes: int | None, default_max: int) -> int:
+    effective_max = max_bytes
+    if effective_max is None:
+        try:
+            from gateway.platforms.base import get_inbound_media_max_bytes  # health: allow PLC0415 -- breaks gateway.platforms.base cycle
+            effective_max = get_inbound_media_max_bytes()
+        except Exception:
+            logger.debug("Remote MEDIA size limit lookup failed", exc_info=True)
+            effective_max = default_max
+    return int(effective_max) if effective_max and effective_max > 0 else default_max
+
+
+def _materialize_remote_ref(
+    ref: ArtifactRef,
+    *,
+    env: Any,
+    target_cache: Path | None,
+    remaining_bytes: int,
+    remaining_seconds: float,
+    validate_media_delivery_path: Any,
+    recent_window: float | None,
+) -> tuple[str, int]:
+    if remaining_bytes <= 0:
+        raise ValueError("remote MEDIA response exceeds the total transfer limit")
+    if remaining_seconds <= 0:
+        raise TimeoutError("remote MEDIA response deadline exceeded")
+    destination = _destination_for(ref, target_cache)
+    try:
+        metadata = env.materialize_file(
+            ref.path,
+            destination,
+            max_bytes=remaining_bytes,
+            timeout=max(1, ceil(remaining_seconds)),
+            require_recent_seconds=recent_window,
+        )
+        local_path = validate_media_delivery_path(str(destination))
+        if not local_path:
+            raise RuntimeError("materialized file failed gateway media validation")
+        actual_size = destination.stat().st_size
+        reported_size = int(metadata.get("size", actual_size))
+        if reported_size != actual_size:
+            raise RuntimeError("materialized file size metadata did not match the gateway file")
+        return local_path, actual_size
+    except Exception:
+        try:
+            destination.unlink(missing_ok=True)
+        except OSError:
+            logger.debug("Remote MEDIA rejected destination cleanup failed", exc_info=True)
+        raise
+
+
+def _resolve_single_media_span(
+    raw_value: str,
+    *,
+    ssh_alias: str | None,
+    task_ids: tuple[str, ...],
+    env_box: list[Any],
+    may_create_bound_env: bool,
+    resolved_refs: dict[ArtifactRef, str | Exception],
+    attempted_remote_refs: set[ArtifactRef],
+    target_cache: Path | None,
+    effective_max: int,
+    materialized_bytes: int,
+    response_deadline: float,
+    validate_media_delivery_path: Any,
+    recent_window: float | None,
+) -> tuple[str | None, str | None, int]:
+    ref = _parse_resource(raw_value, ssh_alias=ssh_alias)
+    if ref.scheme == "file":
+        local_path = validate_media_delivery_path(ref.path)
+        if not local_path:
+            raise ValueError("file URI is not a safe gateway-local file")
+        return f"MEDIA:{local_path}", None, 0
+    if ref.scheme == "legacy":
+        if validate_media_delivery_path(ref.path):
+            return None, None, 0
+        if may_create_bound_env and env_box[0] is None:
+            env_box[0] = _bound_materialization_env(task_ids, ssh_alias=ssh_alias)
+        if env_box[0] is None or not getattr(env_box[0], "supports_file_materialization", False):
+            return None, None, 0
+    elif ref.scheme == "ssh":
+        if may_create_bound_env and env_box[0] is None:
+            env_box[0] = _bound_materialization_env(task_ids, ssh_alias=ssh_alias)
+        if env_box[0] is None or not getattr(env_box[0], "supports_file_materialization", False):
+            raise RuntimeError("current SSH environment cannot materialize files")
+    cached = resolved_refs.get(ref)
+    if isinstance(cached, Exception):
+        raise cached
+    if isinstance(cached, str):
+        return f"MEDIA:{cached}", None, 0
+    if len(attempted_remote_refs) >= _MAX_REMOTE_MEDIA_REFS:
+        raise ValueError(f"remote MEDIA response exceeds the {_MAX_REMOTE_MEDIA_REFS}-file limit")
+    attempted_remote_refs.add(ref)
+    local_path, actual_size = _materialize_remote_ref(
+        ref,
+        env=env_box[0],
+        target_cache=target_cache,
+        remaining_bytes=effective_max - materialized_bytes,
+        remaining_seconds=response_deadline - _monotonic(),
+        validate_media_delivery_path=validate_media_delivery_path,
+        recent_window=recent_window,
+    )
+    resolved_refs[ref] = local_path
+    return f"MEDIA:{local_path}", local_path, actual_size
+
+
 def materialize_response_media(
     response: str,
     *,
@@ -253,7 +365,7 @@ def materialize_response_media(
     if not response or "MEDIA:" not in response:
         return MediaMaterializationResult(response=response)
 
-    from gateway.platforms.base import (
+    from gateway.platforms.base import (  # health: allow PLC0415 -- breaks gateway.platforms.base cycle
         DEFAULT_INBOUND_MEDIA_MAX_BYTES,
         MEDIA_DELIVERY_STRICT_ENV,
         _TRUTHY,
@@ -263,23 +375,15 @@ def materialize_response_media(
 
     task_ids = _candidate_task_ids(task_id, fallback_task_ids)
     may_create_bound_env = env is _ENV_UNSET
-    if env is _ENV_UNSET:
-        env = _active_materialization_env(task_ids)
-
-    effective_max = max_bytes
-    if effective_max is None:
-        try:
-            from gateway.platforms.base import get_inbound_media_max_bytes
-
-            effective_max = get_inbound_media_max_bytes()
-        except Exception:
-            logger.debug("Remote MEDIA size limit lookup failed", exc_info=True)
-            effective_max = DEFAULT_INBOUND_MEDIA_MAX_BYTES
-    if not effective_max or effective_max <= 0:
-        effective_max = DEFAULT_INBOUND_MEDIA_MAX_BYTES
-
+    env_box = [_active_materialization_env(task_ids) if env is _ENV_UNSET else env]
+    effective_max = _resolve_effective_max_bytes(max_bytes, DEFAULT_INBOUND_MEDIA_MAX_BYTES)
     target_cache = Path(cache_dir) if cache_dir is not None else None
     response_deadline = _monotonic() + max(1, int(timeout))
+    recent_window = (
+        _media_delivery_recency_seconds()
+        if os.environ.get(MEDIA_DELIVERY_STRICT_ENV, "0").strip().lower() in _TRUTHY
+        else None
+    )
     replacements: list[tuple[int, int, str]] = []
     materialized: list[str] = []
     failures: list[MediaMaterializationFailure] = []
@@ -289,124 +393,61 @@ def materialize_response_media(
 
     for start, end, raw_value in _media_spans(response):
         source_for_error = _clean_legacy_path(raw_value)
-        destination: Path | None = None
         try:
-            ref = _parse_resource(raw_value, ssh_alias=ssh_alias)
-            source_for_error = ref.path
-
-            if ref.scheme == "file":
-                local_path = validate_media_delivery_path(ref.path)
-                if not local_path:
-                    raise ValueError("file URI is not a safe gateway-local file")
-                replacements.append((start, end, f"MEDIA:{local_path}"))
-                continue
-
-            if ref.scheme == "legacy":
-                local_path = validate_media_delivery_path(ref.path)
-                if local_path:
-                    # Existing local MEDIA behavior remains byte-for-byte stable.
-                    continue
-                if (
-                    may_create_bound_env
-                    and (env is None or not getattr(env, "supports_file_materialization", False))
-                    and ssh_alias
-                ):
-                    env = _bound_materialization_env(task_ids, ssh_alias=ssh_alias)
-                if env is None or not getattr(env, "supports_file_materialization", False):
-                    continue
-                ref = ArtifactRef(scheme="ssh", authority=ssh_alias, path=ref.path)
-
-            if ref in resolved_refs:
-                prior = resolved_refs[ref]
-                if isinstance(prior, Exception):
-                    raise prior
-                replacements.append((start, end, f"MEDIA:{prior}"))
-                continue
-
-            if (
-                may_create_bound_env
-                and (env is None or not getattr(env, "supports_file_materialization", False))
-            ):
-                env = _bound_materialization_env(task_ids, ssh_alias=ssh_alias)
-            if env is None or not getattr(env, "supports_file_materialization", False):
-                raise RuntimeError("current SSH environment cannot materialize files")
-
-            if len(attempted_remote_refs) >= _MAX_REMOTE_MEDIA_REFS:
-                raise ValueError(
-                    f"remote MEDIA response exceeds the {_MAX_REMOTE_MEDIA_REFS}-file limit"
-                )
-            attempted_remote_refs.add(ref)
-            remaining_bytes = int(effective_max) - materialized_bytes
-            if remaining_bytes <= 0:
-                raise ValueError("remote MEDIA response exceeds the total transfer limit")
-            remaining_seconds = response_deadline - _monotonic()
-            if remaining_seconds <= 0:
-                raise TimeoutError("remote MEDIA response deadline exceeded")
-
-            destination = _destination_for(ref, target_cache)
-            recent_window = (
-                _media_delivery_recency_seconds()
-                if os.environ.get(MEDIA_DELIVERY_STRICT_ENV, "0").strip().lower() in _TRUTHY
-                else None
+            replacement, new_local, added_bytes = _resolve_single_media_span(
+                raw_value,
+                ssh_alias=ssh_alias,
+                task_ids=task_ids,
+                env_box=env_box,
+                may_create_bound_env=may_create_bound_env,
+                resolved_refs=resolved_refs,
+                attempted_remote_refs=attempted_remote_refs,
+                target_cache=target_cache,
+                effective_max=effective_max,
+                materialized_bytes=materialized_bytes,
+                response_deadline=response_deadline,
+                validate_media_delivery_path=validate_media_delivery_path,
+                recent_window=recent_window,
             )
-            metadata = env.materialize_file(
-                ref.path,
-                destination,
-                max_bytes=remaining_bytes,
-                timeout=max(1, ceil(remaining_seconds)),
-                require_recent_seconds=recent_window,
-            )
-            # The destination is selected by the gateway. Never trust a remote
-            # backend implementation to redirect validation to another host path.
-            local_path = validate_media_delivery_path(str(destination))
-            if not local_path:
-                try:
-                    destination.unlink()
-                except OSError:
-                    logger.debug("Remote MEDIA rejected destination cleanup failed", exc_info=True)
-                raise RuntimeError("materialized file failed gateway media validation")
-            actual_size = destination.stat().st_size
-            reported_size = int(metadata.get("size", actual_size))
-            if reported_size != actual_size:
-                raise RuntimeError("materialized file size metadata did not match the gateway file")
-            resolved_refs[ref] = local_path
-            materialized.append(local_path)
-            materialized_bytes += actual_size
-            replacements.append((start, end, f"MEDIA:{local_path}"))
+            if new_local:
+                materialized.append(new_local)
+                materialized_bytes += added_bytes
+            if replacement is not None:
+                replacements.append((start, end, replacement))
         except Exception as exc:
-            if destination is not None:
-                try:
-                    destination.unlink()
-                except OSError:
-                    logger.debug("Remote MEDIA failed destination cleanup failed", exc_info=True)
             try:
                 parsed = _parse_resource(raw_value, ssh_alias=ssh_alias)
                 resolved_refs[parsed] = exc
             except Exception:
                 logger.debug("Remote MEDIA failed reference could not be cached", exc_info=True)
-            failures.append(
-                MediaMaterializationFailure(
-                    source_path=source_for_error,
-                    error=str(exc),
-                )
-            )
+            failures.append(MediaMaterializationFailure(source_path=source_for_error, error=str(exc)))
             replacements.append((start, end, ""))
-            logger.warning(
-                "Remote MEDIA materialization failed: %s: %s",
-                type(exc).__name__,
-                exc,
-                exc_info=True,
-            )
+            logger.warning("Remote MEDIA materialization failed: %s: %s", type(exc).__name__, exc, exc_info=True)
 
     if not replacements:
         return MediaMaterializationResult(response=response)
-
     rewritten = response
-    for start, end, replacement in sorted(replacements, reverse=True):
-        rewritten = rewritten[:start] + replacement + rewritten[end:]
+    for start, end, repl in sorted(replacements, reverse=True):
+        rewritten = rewritten[:start] + repl + rewritten[end:]
     rewritten = re.sub(r"\n{3,}", "\n\n", rewritten).strip()
     return MediaMaterializationResult(
-        response=rewritten,
-        materialized_paths=tuple(materialized),
-        failures=tuple(failures),
+        response=rewritten, materialized_paths=tuple(materialized), failures=tuple(failures),
     )
+
+
+async def deliver_inline_response_media(adapter: Any, event: Any, extracted: Any, metadata: Any, reply_to: Any) -> Any:
+    """Send a single Feishu image inline with its caption so text+image stay in one topic reply."""
+    platform_val = str(getattr(getattr(adapter, "platform", None), "value", getattr(adapter, "platform", "")) or "").strip().lower()
+    if (platform_val != "feishu" or len(extracted.media_files) != 1
+            or extracted.images or extracted.local_files or extracted.force_document_attachments):
+        return None
+    path, is_voice = extracted.media_files[0]
+    if is_voice or Path(path).suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
+        return None
+    try:
+        return await adapter.send_image_file(
+            chat_id=event.source.chat_id, image_path=path, caption=extracted.text_content or None,
+            reply_to=reply_to, metadata=metadata)
+    except Exception:
+        logger.warning("[%s] Inline image delivery failed", getattr(adapter, "name", "feishu"), exc_info=True)
+        return None

@@ -1,0 +1,18 @@
+name: chatarch-feishu
+label: ChatArch Feishu compatibility
+# An extension of an existing platform must load eagerly after its dependency;
+# kind: platform would defer it behind a different, unused platform name.
+kind: backend
+version: 0.1.0
+manifest_version: 2
+requires_hermes: ">=0.23.4"
+requires_plugins:
+  - id: feishu
+    version_range: ">=2.0.0,<3"
+description: >
+  Preserve ChatArch native card, topic identity and fail-closed media delivery
+  on top of the installed official Feishu plugin. Reuses that plugin's
+  configuration, SDK, credentials and authorization; does not vendor or
+  replace the external plugin's implementation.
+author: ChatArch
+license: MIT

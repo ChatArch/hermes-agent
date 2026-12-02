@@ -12,7 +12,7 @@ from gateway.session import SessionSource, build_session_key
 
 def _source(*, thread_id=None):
     return SessionSource(
-        platform=Platform.FEISHU,
+        platform=(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")),
         chat_id="oc_chat",
         chat_name="Feishu Chat",
         chat_type="group",
@@ -36,7 +36,7 @@ def _runner():
 
     runner = object.__new__(GatewayRunner)
     runner.config = GatewayConfig(
-        platforms={Platform.FEISHU: PlatformConfig(enabled=True, token="***")}
+        platforms={(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): PlatformConfig(enabled=True, token="***")}
     )
     runner.adapters = {}
     runner._running_agents = {}
@@ -75,7 +75,7 @@ def _adapter():
 
 
 def test_template_command_registered_for_gateway():
-    from hermes_cli.commands import ACTIVE_SESSION_BYPASS_COMMANDS, resolve_command
+    from hermes_cli.commands import ACTIVE_SESSION_BYPASS_COMMANDS, resolve_command, should_bypass_active_session
 
     cmd = resolve_command("template")
     alias = resolve_command("tpl")
@@ -87,7 +87,7 @@ def test_template_command_registered_for_gateway():
     assert cmd.args_hint == "<name|list|create|update|use> [instruction...]"
     assert set(cmd.subcommands) >= {"list", "create", "update", "use"}
     assert "template" in ACTIVE_SESSION_BYPASS_COMMANDS
-    assert "tpl" in ACTIVE_SESSION_BYPASS_COMMANDS
+    assert should_bypass_active_session("tpl")
 
 
 @pytest.mark.asyncio
@@ -112,7 +112,7 @@ async def test_template_command_lists_available_templates_without_starting_threa
 
     runner = _runner()
     adapter = _adapter()
-    runner.adapters = {Platform.FEISHU: adapter}
+    runner.adapters = {(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): adapter}
     event = _event("/tpl list")
 
     result = await runner._handle_template_command(event)
@@ -134,7 +134,7 @@ async def test_template_command_list_handles_empty_template_store(monkeypatch, t
 
     runner = _runner()
     adapter = _adapter()
-    runner.adapters = {Platform.FEISHU: adapter}
+    runner.adapters = {(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): adapter}
     event = _event("/template list")
 
     result = await runner._handle_template_command(event)
@@ -169,7 +169,7 @@ Write a concise PRD with goals, constraints, solution, and acceptance criteria.
 
     runner = _runner()
     adapter = _adapter()
-    runner.adapters = {Platform.FEISHU: adapter}
+    runner.adapters = {(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): adapter}
     event = _event("/template prd draft a PRD")
 
     result = await runner._handle_template_command(event)
@@ -200,7 +200,7 @@ async def test_template_command_create_starts_thread_with_template_authoring_pro
 
     runner = _runner()
     adapter = _adapter()
-    runner.adapters = {Platform.FEISHU: adapter}
+    runner.adapters = {(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): adapter}
     event = _event("/template create prd 按工作区规范写 PRD")
 
     result = await runner._handle_template_command(event)
@@ -223,7 +223,7 @@ async def test_template_command_create_inside_existing_thread_does_not_create_ne
 
     runner = _runner()
     adapter = _adapter()
-    runner.adapters = {Platform.FEISHU: adapter}
+    runner.adapters = {(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): adapter}
     event = _event(
         "/template create prd 把当前讨论沉淀成 PRD 模板",
         thread_id="omt_existing",
@@ -257,7 +257,7 @@ async def test_template_command_update_starts_thread_with_template_update_prompt
 
     runner = _runner()
     adapter = _adapter()
-    runner.adapters = {Platform.FEISHU: adapter}
+    runner.adapters = {(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): adapter}
     event = _event("/template update prd 加上移动端 Feishu 文档规范")
 
     result = await runner._handle_template_command(event)
@@ -282,7 +282,7 @@ async def test_template_command_unknown_use_target_returns_guidance(monkeypatch,
 
     runner = _runner()
     adapter = _adapter()
-    runner.adapters = {Platform.FEISHU: adapter}
+    runner.adapters = {(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): adapter}
     event = _event("/template missing do something")
 
     result = await runner._handle_template_command(event)
@@ -302,7 +302,7 @@ async def test_template_command_rejects_invalid_template_name_before_prompt_or_t
 
     runner = _runner()
     adapter = _adapter()
-    runner.adapters = {Platform.FEISHU: adapter}
+    runner.adapters = {(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): adapter}
     event = _event("/template create ../skills/pwn do not escape")
 
     result = await runner._handle_template_command(event)

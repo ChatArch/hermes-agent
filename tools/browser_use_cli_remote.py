@@ -2,13 +2,18 @@
 import base64
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import shlex
 import tempfile
 
 from hermes_constants import get_hermes_home
+from gateway.ssh_switch_env import cached_env, publish_env
+from gateway.ssh_switch_state import assert_snapshot, runtime_config_snapshot
 from tools.registry import tool_error, tool_result
+
+logger = logging.getLogger(__name__)
 
 # Executed by target Python, with target environment only. No uvx auto-install,
 # Chrome discovery, personal-profile copying, or credential forwarding.
@@ -65,14 +70,14 @@ print(json.dumps(result))
 
 
 def effective_browser_backend(task_id):
-    from tools.terminal_tool import _get_env_config, apply_task_env_overrides, resolve_task_overrides
+    from tools.terminal_tool import _get_env_config, apply_task_env_overrides, resolve_task_overrides  # health: allow PLC0415 -- breaks tools import cycle
     return apply_task_env_overrides(_get_env_config(), resolve_task_overrides(task_id))["env_type"]
 
 
 def browser_exec_ssh(code, session, timeout, task_id, local=False):
-    from tools import browser_use_cli as browser
-    from tools.file_tools import _get_file_ops
-    from tools.terminal_tool import _resolve_container_task_id
+    from tools import browser_use_cli as browser  # health: allow PLC0415 -- breaks tools import cycle
+    from tools.file_tools import _get_file_ops  # health: allow PLC0415 -- breaks tools import cycle
+    from tools.terminal_tool import _resolve_container_task_id  # health: allow PLC0415 -- breaks tools import cycle
 
     cfg = browser._read_browser_cfg()
     if local or cfg.get("use_real_profile"):
@@ -97,6 +102,7 @@ def browser_exec_ssh(code, session, timeout, task_id, local=False):
         if not isinstance(result, dict):
             raise ValueError("Invalid remote browser response")
     except Exception as exc:
+        logger.debug("Remote browser SSH execution failed", exc_info=True)
         return tool_error(str(exc), error_type="remote_browser_execution_failed")
     if session:
         result["session"] = session
@@ -113,5 +119,6 @@ def browser_exec_ssh(code, session, timeout, task_id, local=False):
                     native.setdefault("meta", {})["screenshot_path"] = screenshot
                     return native
         except Exception as exc:
+            logger.debug("Remote browser screenshot materialization failed", exc_info=True)
             result["screenshot_error"] = str(exc)
     return tool_result(result)

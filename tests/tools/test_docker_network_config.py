@@ -62,7 +62,6 @@ def test_every_sandbox_creator_passes_the_full_container_config(monkeypatch):
     assert expected["docker_network"] is False and expected["docker_extra_args"] == ["--user", "1009:1009"]
 
 
-
 def _reuse_guard_harness(
     monkeypatch, *, existing_mode: str, network: bool, extra_args=None, existing_image: str = "python:3.11",
     image_pinned: bool = False, image_pullable: bool = True,

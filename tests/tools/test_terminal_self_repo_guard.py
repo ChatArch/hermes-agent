@@ -7,7 +7,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tools import self_repo_guard
-from tools.environments.local import LocalEnvironment
 
 
 def _make_env_config(**overrides):
@@ -18,7 +17,6 @@ def _make_env_config(**overrides):
         "host_cwd": None,
         "modal_mode": "auto",
         "docker_image": "",
-        "singularity_image": "",
         "modal_image": "",
         "daytona_image": "",
     }
@@ -39,7 +37,7 @@ def _run(command, config, monkeypatch, repo_root, session_cwds=None,
 
     monkeypatch.setattr(self_repo_guard, "get_running_source_root", lambda: repo_root)
     monkeypatch.setattr(self_repo_guard, "guard_active", lambda: guard_on)
-    mock_env = MagicMock(spec=LocalEnvironment)
+    mock_env = MagicMock()
     mock_env.execute.return_value = {"output": "ok", "returncode": 0}
     mock_env.cwd = config["cwd"]
 

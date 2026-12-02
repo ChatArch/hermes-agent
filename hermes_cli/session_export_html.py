@@ -554,10 +554,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <body>
     <div class="layout {layout_class}">
         {sidebar_html}
-
+        
         <div class="main-content">
             {sessions_html}
-
+            
             <footer>
                 Built with ☤ Hermes Agent • Generated on {generated_at}
             </footer>

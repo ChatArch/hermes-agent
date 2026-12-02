@@ -7,8 +7,6 @@ re-sent lower/split/background, 251 of them test suites).
 import json
 from unittest.mock import patch, MagicMock
 
-from tools.environments.local import LocalEnvironment
-
 # ---------------------------------------------------------------------------
 # Shared test config dict — mirrors _get_env_config() return shape.
 # ---------------------------------------------------------------------------
@@ -21,7 +19,6 @@ def _make_env_config(**overrides):
         "host_cwd": None,
         "modal_mode": "auto",
         "docker_image": "",
-        "singularity_image": "",
         "modal_image": "",
         "daytona_image": "",
     }
@@ -52,7 +49,7 @@ class TestForegroundTimeoutCap:
         deadline = time.time() + 10
         while not marker.exists() and time.time() < deadline:
             time.sleep(0.05)
-        assert marker.read_text().count("x") == 1  # ran exactly once, in the background
+        assert marker.read_text(encoding="utf-8-sig").count("x") == 1  # ran exactly once, in the background
 
     def test_zero_timeout_rejected(self):
         """timeout=0 must be rejected, not silently coerced to the default."""
@@ -83,7 +80,7 @@ class TestForegroundTimeoutCap:
         with patch("tools.terminal_tool._get_env_config", return_value=_make_env_config()), \
              patch("tools.terminal_tool._start_cleanup_thread"):
 
-            mock_env = MagicMock(spec=LocalEnvironment)
+            mock_env = MagicMock()
             mock_env.execute.return_value = {"output": "usage", "returncode": 0}
 
             with patch("tools.terminal_tool._active_environments", {"default": mock_env}), \
@@ -108,7 +105,7 @@ class TestForegroundTimeoutCap:
                     return_value=_make_env_config(timeout=900)), \
              patch("tools.terminal_tool._start_cleanup_thread"):
 
-            mock_env = MagicMock(spec=LocalEnvironment)
+            mock_env = MagicMock()
             mock_env.execute.return_value = {"output": "done", "returncode": 0}
 
             with patch("tools.terminal_tool._active_environments", {"default": mock_env}), \
@@ -128,7 +125,7 @@ class TestForegroundTimeoutCap:
         with patch("tools.terminal_tool._get_env_config", return_value=_make_env_config()), \
              patch("tools.terminal_tool._start_cleanup_thread"):
 
-            mock_env = MagicMock(spec=LocalEnvironment)
+            mock_env = MagicMock()
             mock_env.execute.return_value = {"output": "done", "returncode": 0}
 
             with patch("tools.terminal_tool._active_environments", {"default": mock_env}), \
@@ -151,7 +148,7 @@ class TestPromotionKeepsTheDetachmentGuard:
 
         with patch("tools.terminal_tool._get_env_config", return_value=_make_env_config()), \
              patch("tools.terminal_tool._start_cleanup_thread"):
-            result = json.loads(terminal_tool(command="sleep 5 &", timeout=9999))
+            result = json.loads(terminal_tool(command="sleep 5 & echo started", timeout=9999))
             result2 = json.loads(terminal_tool(command="nohup make test", timeout=9999))
         assert "'&' backgrounding" in result["error"]
         assert "nohup" in result2["error"]

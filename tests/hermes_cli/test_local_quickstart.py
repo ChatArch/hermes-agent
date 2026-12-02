@@ -22,16 +22,6 @@ from hermes_cli.local_runtime.binaries import Engine
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     from hermes_cli import web_server
-    from hermes_cli.local_runtime.estimator import HardwareBudget
-
-    budget = HardwareBudget(
-        usable_vram_bytes=64 << 30,
-        total_device_bytes=64 << 30,
-        ram_available_bytes=64 << 30,
-    )
-    monkeypatch.setattr(
-        "hermes_cli.local_runtime.hardware.probe_budget", lambda **kwargs: budget
-    )
 
     test_client = TestClient(web_server.app)
     test_client.headers[web_server._SESSION_HEADER_NAME] = web_server._SESSION_TOKEN
@@ -76,7 +66,7 @@ def test_quickstart_without_recommendation_requires_explicit_choice(client, monk
 
     calls: list[tuple] = []
 
-    def download(job, plan, label):
+    def download(job, plan, label, entry=None):
         calls.append(("download", label))
 
     class Server:
@@ -328,7 +318,7 @@ def test_quickstart_prices_after_installing_the_engine(client, monkeypatch):
     monkeypatch.setattr(lm, "_runtime_target", lambda backend=None: ("b1", "vulkan"))
     monkeypatch.setattr(lm.binaries, "installed_engine", lambda *a, **k: None)
     monkeypatch.setattr(lm.binaries, "ensure_engine", lambda backend, **kw: installed.append(backend))
-    monkeypatch.setattr(lm, "_run_download_plan", lambda job, plan, label: downloaded.append(label))
+    monkeypatch.setattr(lm, "_run_download_plan", lambda job, plan, label, entry=None: downloaded.append(label))
     monkeypatch.setattr(lm, "_ensure_server", lambda *a, **k: None)
     monkeypatch.setattr(lm, "_assign_default", lambda job, model_id: assigned.append(model_id))
 

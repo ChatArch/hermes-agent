@@ -15,6 +15,23 @@ from gateway.ssh_bindings import (LOCAL_BACKEND, get_backend_auto_policy,
     resolve_binding_task_overrides, resolve_binding_target, set_backend_auto_enabled)
 logger = logging.getLogger("gateway.run")
 
+def _is_feishu_platform(platform: Any) -> bool:
+    return str(getattr(platform, "value", platform) or "").strip().lower() == "feishu"
+
+
+def _find_feishu_adapter(runner: Any, source: Any = None) -> Any:
+    profile = str(getattr(source, "profile", "") or "").strip() if source is not None else ""
+    if profile:
+        p_map = getattr(runner, "_profile_adapters", {}).get(profile) or {}
+        for key, adapter in p_map.items():
+            if _is_feishu_platform(key):
+                return adapter
+    for key, adapter in (getattr(runner, "adapters", None) or {}).items():
+        if _is_feishu_platform(key):
+            return adapter
+    return None
+
+
 class ChatArchGatewayMixin:
     async def _handle_local_command_during_drain(self, event: MessageEvent):
         return f"⏳ Gateway is {self._status_action_gerund()} and is not accepting new work right now."
@@ -221,7 +238,7 @@ class ChatArchGatewayMixin:
 
         source = event.source
         original_session_key = self._session_key_for_source(source)
-        adapter = self.adapters.get(source.platform)
+        adapter = _find_feishu_adapter(self, source)
         thread_source = source
         original_message_id = getattr(event, "message_id", None)
         reply_anchor_message_id = getattr(event, "reply_to_message_id", None) or original_message_id
@@ -304,7 +321,7 @@ class ChatArchGatewayMixin:
     async def _handle_template_command(self, event: MessageEvent) -> Any:
         """Handle Feishu `/template` thread launcher."""
         source = event.source
-        if source.platform != Platform.FEISHU:
+        if not _is_feishu_platform(source.platform):
             return "/template is currently supported only on Feishu."
 
         action, name, instruction = self._parse_template_args(event.get_command_args())
@@ -346,13 +363,165 @@ class ChatArchGatewayMixin:
             reset_existing_thread=False,
         )
 
+    def _ssh_render_backend_lines(self, section_key: str) -> list[str]:
+        targets = load_ssh_targets()
+        resolved = resolve_binding_target(section_key, targets=targets)
+        current = resolved[0].alias if resolved else LOCAL_BACKEND
+        backends = [LOCAL_BACKEND, *[t.alias for t in targets]]
+        policy = list_backend_auto_policies(section_key, backends)
+        fmt = lambda v: "on" if v else "off"
+        local_marks = (["current"] if current == LOCAL_BACKEND else []) + [f"auto:{fmt(policy.get(LOCAL_BACKEND, True))}"]
+        lines = ["SSH backends:", f"- `{LOCAL_BACKEND}` (local; {', '.join(local_marks)})"]
+        for target in targets:
+            marks = (["current"] if current == target.alias else []) + [f"auto:{fmt(policy.get(target.alias, False))}"]
+            details = [f"{k}={v}" for k, v in (("host", target.host), ("user", target.user), ("port", target.port), ("cwd", target.cwd)) if v]
+            if target.identity_file:
+                details.append("identity=[REDACTED_PATH]")
+            suffix = f" — {'; '.join(details)}" if details else ""
+            lines.append(f"- `{target.alias}` (ssh; {', '.join(marks)}){suffix}")
+        return lines
+
+    def _ssh_cmd_status(self, section_key: str) -> str:
+        targets = load_ssh_targets()
+        resolved = resolve_binding_target(section_key, targets=targets)
+        current = resolved[0].alias if resolved else LOCAL_BACKEND
+        backends = [LOCAL_BACKEND, *[t.alias for t in targets]]
+        policy = list_backend_auto_policies(section_key, backends)
+        lines = [
+            "SSH status:",
+            f"- current backend: `{current}`",
+            f"- backend type: {'local' if current == LOCAL_BACKEND else 'ssh'}",
+            f"- section key: {section_key}",
+        ]
+        if resolved:
+            binding, target = resolved
+            if target.host:
+                lines.append(f"- host: {target.host}")
+            if target.user:
+                lines.append(f"- user: {target.user}")
+            if target.port:
+                lines.append(f"- port: {target.port}")
+            if target.identity_file:
+                lines.append("- identity: [REDACTED_PATH]")
+            if binding.cwd or target.cwd:
+                lines.append(f"- cwd: {binding.cwd or target.cwd}")
+        lines.append("- auto-switch policy:")
+        for name in backends:
+            default_val = is_local_backend(name)
+            lines.append(f"  - `{name}`: {'on' if policy.get(name, default_val) else 'off'}")
+        return "\n".join(lines)
+
+    async def _ssh_cmd_test(self, backend: str) -> str:
+        if not backend:
+            return "Usage: /ssh test <backend>"
+        if is_local_backend(backend):
+            return "SSH test: `local` backend is available."
+        target = find_ssh_target(load_ssh_targets(), backend)
+        if target is None:
+            return f"Unknown backend: `{backend}`. Use /ssh list to see backends."
+        target_error = validate_ssh_target_for_runtime(target)
+        if target_error:
+            return target_error
+        return f"SSH test: `{backend}` is configured. No binding was changed."
+
+
+    def _ssh_cmd_toggle(self, section_key: str, action: str, backend: str) -> str:
+        if not backend:
+            return f"Usage: /ssh {action} <backend|all>"
+        enabled = action == "on"
+        targets = load_ssh_targets()
+        backends = [LOCAL_BACKEND, *[t.alias for t in targets]]
+        if backend == "all":
+            failed = [name for name in backends if not set_backend_auto_enabled(section_key, name, enabled).ok]
+            if failed:
+                return f"Failed to update auto-switch policy for: {', '.join(f'`{n}`' for n in failed)}"
+            state, effect = ("enabled", "allowed") if enabled else ("disabled", "will require approval")
+            suffix = "" if enabled else " current backend remains unchanged."
+            return f"All backend auto-switch policies {state} for this section: {', '.join(f'`{n}`' for n in backends)}. Model-initiated use {effect}.{suffix}"
+        if not is_local_backend(backend) and find_ssh_target(targets, backend) is None:
+            return f"Unknown backend: `{backend}`. Use /ssh list to see backends."
+        update = set_backend_auto_enabled(section_key, backend, enabled)
+        if not update.ok:
+            return update.message or f"Backend `{backend}` auto-switch policy was not changed."
+        state, effect = ("enabled", "allowed") if update.enabled else ("disabled", "will require approval")
+        return f"Backend `{backend}` auto-switch {state} for this section; model-initiated use {effect}."
+
+    async def _ssh_cmd_use(self, event: MessageEvent, section_key: str, parts: list[str], backend: str) -> str:
+        from gateway.ssh_switch_apply import apply_backend_selection  # health: allow PLC0415 -- lazy switch apply
+        from gateway.ssh_switch_store import SshStateUnavailable  # health: allow PLC0415 -- lazy switch store
+        if not backend:
+            return "Usage: /ssh use <backend> [--cwd <remote-path>]"
+        if is_local_backend(backend):
+            try:
+                apply_backend_selection(section_key, [], LOCAL_BACKEND, targets=load_ssh_targets(), source="user")
+            except SshStateUnavailable as exc:
+                return str(exc)
+            self._evict_cached_agent(section_key)
+            return "Backend switched for this section: `local`."
+        target = find_ssh_target(load_ssh_targets(), backend)
+        if target is None:
+            return f"Unknown backend: `{backend}`. No binding was changed. Use /ssh list to see backends."
+        target_error = validate_ssh_target_for_runtime(target)
+        if target_error:
+            return target_error
+        cwd = None
+        if "--cwd" in parts:
+            idx = parts.index("--cwd")
+            if idx + 1 >= len(parts):
+                return "Usage: /ssh use <backend> --cwd <remote-path>"
+            cwd = parts[idx + 1]
+        bind_source, err = await self._ssh_resolve_bind_source(event)
+        if err:
+            return err
+        bind_key = self._session_key_for_source(bind_source)
+        try:
+            binding = apply_backend_selection(bind_key, [], backend, targets=load_ssh_targets(), cwd=cwd, source="user")
+        except SshStateUnavailable as exc:
+            return str(exc)
+        self._evict_cached_agent(bind_key)
+        lines = [f"Backend switched for this section: `{binding.alias}`", "- backend type: ssh", f"- section key: {bind_key}"]
+        effective_cwd = binding.cwd or target.cwd
+        if target.host:
+            lines.append(f"- host: {target.host}")
+        if target.user:
+            lines.append(f"- user: {target.user}")
+        if target.port:
+            lines.append(f"- port: {target.port}")
+        if target.identity_file:
+            lines.append("- identity: [REDACTED_PATH]")
+        if effective_cwd:
+            lines.append(f"- cwd: {effective_cwd}")
+        if bind_source.thread_id and bind_source.thread_id != event.source.thread_id:
+            lines.append(f"- thread: {bind_source.thread_id}")
+        return "\n".join(lines)
+
+    async def _ssh_resolve_bind_source(self, event: MessageEvent):
+        source = event.source
+        if source.thread_id:
+            return source, None
+        if not _is_feishu_platform(source.platform):
+            return None, "Please run `/ssh use <backend>` inside a thread/section that supports backend bindings."
+        adapter = _find_feishu_adapter(self, source)
+        create_thread = getattr(adapter, "create_thread", None) if adapter else None
+        if create_thread is None:
+            return None, "Feishu /ssh use is unavailable: adapter does not support thread creation."
+        if not getattr(event, "message_id", None):
+            return None, "Feishu /ssh use requires a message id to create a thread."
+        result = await create_thread(source.chat_id, "SSH backend binding", reply_to=str(event.message_id))
+        if not getattr(result, "success", False):
+            return None, f"Failed to create Feishu thread: {getattr(result, 'error', 'unknown error')}"
+        thread_id = getattr(result, "thread_id", None) or getattr(result, "message_id", None)
+        if not thread_id:
+            return None, "Failed to create Feishu thread: response did not include a thread id."
+        return dataclasses.replace(
+            source, thread_id=str(thread_id), parent_chat_id=source.chat_id,
+            message_id=getattr(result, "message_id", None) or event.message_id,
+        ), None
+
     async def _handle_ssh_command(self, event: MessageEvent) -> str:
         """Handle gateway `/ssh` section backend commands."""
-
-        raw_args = event.get_command_args().strip()
-        parts = raw_args.split()
+        parts = event.get_command_args().strip().split()
         action = parts[0].lower() if parts else "help"
-
         usage = (
             "Usage:\n"
             "/ssh list — list local plus configured SSH backends\n"
@@ -362,212 +531,22 @@ class ChatArchGatewayMixin:
             "/ssh on <backend|all> — allow model-initiated switching to that backend, or every backend\n"
             "/ssh off <backend|all> — require approval before model-initiated switching to that backend, or every backend"
         )
-
         if action in {"help", ""}:
             return usage
-
         section_key = self._session_key_for_source(event.source)
-
-        def _backend_arg() -> str:
-            return normalize_backend_name(parts[1]) if len(parts) > 1 else ""
-
-        def _target_for_backend(backend: str):
-            if is_local_backend(backend):
-                return None
-            return find_ssh_target(load_ssh_targets(), backend)
-
-        def _known_backend_names() -> list[str]:
-            return [LOCAL_BACKEND, *[target.alias for target in load_ssh_targets()]]
-
-        def _format_auto(value: bool) -> str:
-            return "on" if value else "off"
-
-        def _render_backend_lines() -> list[str]:
-            resolved = resolve_binding_target(section_key, targets=load_ssh_targets())
-            current = resolved[0].alias if resolved else LOCAL_BACKEND
-            backends = _known_backend_names()
-            policy = list_backend_auto_policies(section_key, backends)
-            lines = ["SSH backends:"]
-            local_marks = []
-            if current == LOCAL_BACKEND:
-                local_marks.append("current")
-            local_marks.append(f"auto:{_format_auto(policy.get(LOCAL_BACKEND, True))}")
-            lines.append(f"- `{LOCAL_BACKEND}` (local; {', '.join(local_marks)})")
-            for target in load_ssh_targets():
-                marks = []
-                if current == target.alias:
-                    marks.append("current")
-                marks.append(f"auto:{_format_auto(policy.get(target.alias, False))}")
-                details = []
-                if target.host:
-                    details.append(f"host={target.host}")
-                if target.user:
-                    details.append(f"user={target.user}")
-                if target.port:
-                    details.append(f"port={target.port}")
-                if target.cwd:
-                    details.append(f"cwd={target.cwd}")
-                if target.identity_file:
-                    details.append("identity=[REDACTED_PATH]")
-                suffix = f" — {'; '.join(details)}" if details else ""
-                lines.append(f"- `{target.alias}` (ssh; {', '.join(marks)}){suffix}")
-            return lines
-
+        backend = normalize_backend_name(parts[1]) if len(parts) > 1 else ""
         if action == "list":
-            return "\n".join(_render_backend_lines())
-
+            return "\n".join(self._ssh_render_backend_lines(section_key))
         if action == "status":
-            resolved = resolve_binding_target(section_key, targets=load_ssh_targets())
-            current = resolved[0].alias if resolved else LOCAL_BACKEND
-            policy = list_backend_auto_policies(section_key, _known_backend_names())
-            lines = [
-                "SSH status:",
-                f"- current backend: `{current}`",
-                f"- backend type: {'local' if current == LOCAL_BACKEND else 'ssh'}",
-                f"- section key: {section_key}",
-                "- auto-switch:",
-            ]
-            for backend in _known_backend_names():
-                lines.append(f"  - `{backend}`: {_format_auto(policy.get(backend, is_local_backend(backend)))}")
-            if resolved is not None:
-                binding, target = resolved
-                lines.extend([
-                    f"- binding source: {binding.source}",
-                ])
-                if target.host:
-                    lines.append(f"- host: {target.host}")
-                if target.user:
-                    lines.append(f"- user: {target.user}")
-                if target.port:
-                    lines.append(f"- port: {target.port}")
-                cwd = binding.cwd or target.cwd
-                if cwd:
-                    lines.append(f"- cwd: {cwd}")
-                if target.identity_file:
-                    lines.append("- identity: [REDACTED_PATH]")
-            return "\n".join(lines)
-
+            return self._ssh_cmd_status(section_key)
         if action == "test":
-            backend = _backend_arg()
-            if not backend:
-                return "Usage: /ssh test <backend>"
-            if is_local_backend(backend):
-                return "SSH test: `local` backend is available."
-            target = _target_for_backend(backend)
-            if target is None:
-                return f"Unknown backend: `{backend}`. Use /ssh list to see backends."
-            target_error = validate_ssh_target_for_runtime(target)
-            if target_error:
-                return target_error
-            return f"SSH test: `{backend}` is configured. No binding was changed."
-
+            return await self._ssh_cmd_test(backend)
         if action in {"on", "off"}:
-            backend = _backend_arg()
-            if not backend:
-                return f"Usage: /ssh {action} <backend|all>"
-            if backend.lower() == "all":
-                enabled = action == "on"
-                backends = _known_backend_names()
-                failed: list[str] = []
-                for name in backends:
-                    update = set_backend_auto_enabled(section_key, name, enabled)
-                    if not update.ok:
-                        failed.append(name)
-                if failed:
-                    return f"Failed to update backend auto-switch policy for: {', '.join(f'`{name}`' for name in failed)}"
-                state = "enabled" if enabled else "disabled"
-                effect = "allowed" if enabled else "will require approval"
-                suffix = "" if enabled else " current backend remains unchanged."
-                return (
-                    f"All backend auto-switch policies {state} for this section: "
-                    + ", ".join(f"`{name}`" for name in backends)
-                    + f". Model-initiated use {effect}."
-                    + suffix
-                )
-            if not is_local_backend(backend) and _target_for_backend(backend) is None:
-                return f"Unknown backend: `{backend}`. Use /ssh list to see backends."
-            update = set_backend_auto_enabled(section_key, backend, action == "on")
-            if not update.ok:
-                return update.message or f"Backend `{backend}` auto-switch policy was not changed."
-            state = "enabled" if update.enabled else "disabled"
-            effect = "allowed" if update.enabled else "will require approval"
-            return f"Backend `{backend}` auto-switch {state} for this section; model-initiated use {effect}."
-
+            return self._ssh_cmd_toggle(section_key, action, backend)
         if action == "use":
-            backend = _backend_arg()
-            if not backend:
-                return "Usage: /ssh use <backend> [--cwd <remote-path>]"
-            if is_local_backend(backend):
-                from gateway.ssh_switch_apply import apply_backend_selection
-                from gateway.ssh_switch_store import SshStateUnavailable
-                try:
-                    apply_backend_selection(section_key, [], LOCAL_BACKEND,
-                                            targets=load_ssh_targets(), source="user")
-                except SshStateUnavailable as exc:
-                    return str(exc)
-                self._evict_cached_agent(section_key)
-                return "Backend switched for this section: `local`."
+            return await self._ssh_cmd_use(event, section_key, parts, backend)
+        return f"Unknown /ssh subcommand: `{action}`.\n\n{usage}"
 
-            target = _target_for_backend(backend)
-            if target is None:
-                return f"Unknown backend: `{backend}`. No binding was changed. Use /ssh list to see backends."
-            target_error = validate_ssh_target_for_runtime(target)
-            if target_error:
-                return target_error
-            cwd = None
-            if "--cwd" in parts:
-                idx = parts.index("--cwd")
-                if idx + 1 >= len(parts):
-                    return "Usage: /ssh use <backend> --cwd <remote-path>"
-                cwd = parts[idx + 1]
-
-            source = event.source
-            bind_source = source
-            if not source.thread_id:
-                if source.platform != Platform.FEISHU:
-                    return "Please run `/ssh use <backend>` inside a thread/section that supports backend bindings."
-                adapter = self.adapters.get(source.platform)
-                create_thread = getattr(adapter, "create_thread", None) if adapter else None
-                if create_thread is None:
-                    return "Feishu /ssh use is unavailable: adapter does not support thread creation."
-                if not getattr(event, "message_id", None):
-                    return "Feishu /ssh use requires a message id to create a thread."
-                result = await create_thread(source.chat_id, "SSH backend binding", reply_to=str(event.message_id))
-                if not getattr(result, "success", False):
-                    return f"Failed to create Feishu thread: {getattr(result, 'error', 'unknown error')}"
-                thread_id = getattr(result, "thread_id", None) or getattr(result, "message_id", None)
-                if not thread_id:
-                    return "Failed to create Feishu thread: response did not include a thread id."
-                bind_source = dataclasses.replace(
-                    source,
-                    thread_id=str(thread_id),
-                    parent_chat_id=source.chat_id,
-                    message_id=getattr(result, "message_id", None) or event.message_id,
-                )
-
-            bind_key = self._session_key_for_source(bind_source)
-            from gateway.ssh_switch_apply import apply_backend_selection
-            from gateway.ssh_switch_store import SshStateUnavailable
-            try:
-                binding = apply_backend_selection(bind_key, [], backend, targets=load_ssh_targets(),
-                                                  cwd=cwd, source="user")
-            except SshStateUnavailable as exc:
-                return str(exc)
-            self._evict_cached_agent(bind_key)
-            lines = [
-                f"Backend switched for this section: `{binding.alias}`",
-                "- backend type: ssh",
-                f"- section key: {bind_key}",
-            ]
-            effective_cwd = binding.cwd or target.cwd
-            if effective_cwd:
-                lines.append(f"- cwd: {effective_cwd}")
-            if target.identity_file:
-                lines.append("- identity: [REDACTED_PATH]")
-            lines.append("Future terminal/file/execute_code calls in this section will use this backend.")
-            return "\n".join(lines)
-
-        return usage
 
     async def _handle_thread_command(self, event: MessageEvent):
         """Handle Feishu /thread <prompt>.
@@ -578,7 +557,7 @@ class ChatArchGatewayMixin:
         thread's Hermes session and running the prompt in the same thread.
         """
         source = event.source
-        if source.platform != Platform.FEISHU:
+        if not _is_feishu_platform(source.platform):
             return "/thread is currently supported only on Feishu."
 
         prompt = event.get_command_args().strip()
@@ -638,7 +617,7 @@ class ChatArchGatewayMixin:
         try:
             interrupt_method(interrupt_text)
         except Exception as exc:
-            logger.warning("Interrupt failed for session %s: %s", quick_key, exc)
+            logger.warning("Interrupt failed for session %s: %s", quick_key, exc, exc_info=True)
             return "⚠️ Interrupt failed. The current run was not interrupted."
         preview_source = " ".join(interrupt_text.split())
         preview = preview_source[:60] + ("..." if len(preview_source) > 60 else "")
@@ -685,7 +664,7 @@ class ChatArchGatewayMixin:
             if MEDIA_RESOURCE_URI_RE.search(response):
                 return ChatArchGatewayMixin._remote_media_failure_response(response)
         except Exception:
-            # If the detector itself fails, keep the user-facing output safe.
+            logger.debug("Remote MEDIA detection failed; failing closed", exc_info=True)
             return ChatArchGatewayMixin._remote_media_failure_response(response)
         return response
 

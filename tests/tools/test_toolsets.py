@@ -160,6 +160,10 @@ class TestToolsetConsistency:
             assert "tools" in ts, f"{name} missing tools"
             assert "includes" in ts, f"{name} missing includes"
 
+    def test_importing_toolsets_gives_the_registry_the_core_tool_names(self):
+        from tools.registry import registry
+        assert registry.core_tool_names == frozenset(toolsets_mod._HERMES_CORE_TOOLS)
+
 class TestPluginToolsets:
     def test_get_all_toolsets_includes_plugin_toolset(self, monkeypatch):
         reg = ToolRegistry()
@@ -199,7 +203,7 @@ class TestResolveToolsetIncludeRegistry:
         finally:
             registry.deregister("__probe_registry_only_tool__")
 
-        assert {"terminal", "process_manage", "ssh_mode"} <= static, static
+        assert "terminal" in static, static
         # Registered into 'terminal' but not part of the static definition — it
         # must only appear in the merged view.
         assert "__probe_registry_only_tool__" in merged
@@ -242,11 +246,3 @@ class TestResolveToolsetMemo:
         assert get_toolset_calls["n"] == 2, (
             "generation bump must invalidate the memo and re-resolve"
         )
-
-    def test_memo_result_matches_fresh_resolution(self):
-        """The memo must never change the resolved result."""
-        toolsets_mod._resolve_toolset_memo.clear()
-        first = resolve_toolset("hermes-cli", include_registry=False)
-        second = resolve_toolset("hermes-cli", include_registry=False)
-        assert first == second
-        assert first  # non-empty sanity

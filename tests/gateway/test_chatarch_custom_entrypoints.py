@@ -19,7 +19,7 @@ from gateway.session import SessionSource, build_session_key
 
 def _source(*, thread_id=None):
     return SessionSource(
-        platform=Platform.FEISHU,
+        platform=(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")),
         chat_id="oc_chat",
         chat_name="Feishu Chat",
         chat_type="group",
@@ -43,7 +43,7 @@ def _runner():
 
     runner = object.__new__(GatewayRunner)
     runner.config = GatewayConfig(
-        platforms={Platform.FEISHU: PlatformConfig(enabled=True, token="***")}
+        platforms={(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): PlatformConfig(enabled=True, token="***")}
     )
     runner.adapters = {}
     runner._startup_restore_in_progress = False

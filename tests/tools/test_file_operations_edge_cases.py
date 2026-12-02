@@ -5,7 +5,6 @@ Covers:
 - ``_check_lint()`` robustness against file paths containing curly braces
 """
 
-import subprocess
 import os
 import sys
 
@@ -55,66 +54,6 @@ class TestIsLikelyBinary:
         # Remaining 1000 chars: all NUL → ignored by [:1000] slice
         sample = "\x00" * 200 + "a" * 800 + "\x00" * 1000
         assert ops._is_likely_binary("file.xyz", content_sample=sample) is False
-
-    def test_replacement_char_from_utf8_boundary_sample_is_not_binary(self, ops):
-        """A lossy ``head -c`` sample ending mid-codepoint is still text."""
-        sample = "a" * 998 + "\ufffd"
-
-        assert ops._is_likely_binary(
-            "blog/2026-08-06-chatblog-post.mdx",
-            content_sample=sample,
-            raw_utf8_status="text",
-        ) is False
-
-    def test_replacement_char_from_invalid_raw_utf8_remains_binary(self, ops):
-        """True invalid bytes decoded to U+FFFD must stay protected."""
-        sample = "valid prefix \ufffd invalid byte"
-
-        assert ops._is_likely_binary(
-            "notes.txt",
-            content_sample=sample,
-            raw_utf8_status="invalid",
-        ) is True
-
-
-class TestRawUtf8SampleStatus:
-    """Verify the raw-byte probe that disambiguates lossy terminal samples."""
-
-    @pytest.fixture()
-    def ops(self, tmp_path):
-        class SubprocessEnv:
-            cwd = str(tmp_path)
-
-            def execute(self, command, cwd=None, **kwargs):
-                proc = subprocess.run(
-                    command,
-                    shell=True,
-                    executable="/bin/bash",
-                    cwd=cwd or self.cwd,
-                    input=kwargs.get("stdin_data"),
-                    text=True,
-                    capture_output=True,
-                    timeout=kwargs.get("timeout"),
-                    check=False,
-                )
-                return {"output": proc.stdout, "returncode": proc.returncode}
-
-        return ShellFileOperations(SubprocessEnv())
-
-    def test_utf8_sample_ending_mid_codepoint_is_text(self, ops, tmp_path):
-        path = tmp_path / "article.mdx"
-        path.write_bytes(b"a" * 998 + "把\n正常 MDX 文本\n".encode())
-
-        assert ops._raw_utf8_sample_status(str(path), 1000, path.stat().st_size) == "text"
-
-    def test_invalid_utf8_and_nul_are_not_text(self, ops, tmp_path):
-        invalid = tmp_path / "invalid.txt"
-        invalid.write_bytes(b"valid prefix \xff invalid byte\n")
-        nul = tmp_path / "nul.txt"
-        nul.write_bytes(b"text prefix\x00text suffix\n")
-
-        assert ops._raw_utf8_sample_status(str(invalid), 1000, invalid.stat().st_size) == "invalid"
-        assert ops._raw_utf8_sample_status(str(nul), 1000, nul.stat().st_size) == "binary"
 
 
 # =========================================================================
@@ -288,41 +227,6 @@ class TestCheckLintDelta:
 # =========================================================================
 
 
-@pytest.mark.platforms("linux")
-class TestPaginationBounds:
-    """Exercise the real backend protocol instead of matching shell command text."""
-
-    ops = TestRawUtf8SampleStatus.ops
-
-    def test_read_file_clamps_offset_and_limit(self, ops, tmp_path):
-        (tmp_path / "notes.txt").write_text("line1\nline2\n")
-        result = ops.read_file("notes.txt", offset=0, limit=0)
-        assert result.error is None
-        assert result.content.strip() == "1|line1"
-        assert result.total_lines == 2
-
-    def test_read_file_allows_utf8_text_when_head_sample_ends_mid_codepoint(self, ops, tmp_path):
-        text = "a" * 998 + "把\n# UTF-8 boundary\n正常 MDX 文本\n"
-        (tmp_path / "article.mdx").write_text(text, encoding="utf-8")
-        result = ops.read_file("article.mdx")
-        assert result.error is None
-        assert result.is_binary is False
-        assert "# UTF-8 boundary" in result.content
-
-    def test_read_file_raw_allows_utf8_text_when_head_sample_ends_mid_codepoint(self, ops, tmp_path):
-        text = "a" * 998 + "把\n# UTF-8 boundary\n正常 MDX 文本\n"
-        (tmp_path / "article.mdx").write_text(text, encoding="utf-8")
-        result = ops.read_file_raw("article.mdx")
-        assert result.error is None
-        assert result.is_binary is False
-        assert result.content == text
-
-    def test_search_clamps_offset_and_limit(self, ops, tmp_path):
-        (tmp_path / "notes.py").write_text("value = 1\n")
-        result = ops.search("*.py", target="files", path=".", offset=-4, limit=-2)
-        assert result.error is None
-        assert len(result.files) == 1
-        assert result.files[0].endswith("notes.py")
 
 
 # =========================================================================

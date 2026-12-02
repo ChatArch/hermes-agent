@@ -328,7 +328,6 @@ def test_partial_apply_blocks_real_consumer_entrypoints(bound_session, monkeypat
         executed.append(True)
         raise AssertionError("execution must not be reached")
     monkeypatch.setattr(terminal_tool, "_acquire_env", must_not_execute)
-    monkeypatch.setattr(code_execution_tool, "SANDBOX_AVAILABLE", True)
     monkeypatch.setattr(code_execution_tool, "_execute_remote", must_not_execute)
     canary = tmp_path / "must-not-read.txt"
     canary.write_text("HOST-FALLBACK-CANARY")
@@ -350,7 +349,7 @@ def _finish_managed_command(plan, execute):
     from types import SimpleNamespace
     env = SimpleNamespace(cwd=plan.cwd, execute=execute)
     return terminal_tool._run_foreground("cd /after", env, plan, task_id=TASK,
-        session_id=TASK, session_key=SESSION, workdir=None, approval_note=None,
+        session_id=TASK, session_key=SESSION, cwd_key=SESSION, workdir=None, approval_note=None,
         clear_interrupt=False, metered=False)
 
 

@@ -1,10 +1,6 @@
 """Shared helpers for the real-process Windows hand-off protocol tests (not collected)."""
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
-from datetime import datetime
-from functools import wraps
-import json
 import os
 from pathlib import Path
 import re
@@ -21,144 +17,6 @@ MARKER_PS1 = ROOT / 'scripts/desktop-update/marker.ps1'
 MARKER = '.hermes-update-in-progress'
 POWERSHELL = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'),
                           'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-
-_TRACE_MODULES = {
-    'test_desktop_update_windows_commit_outcome': ('commit', (
-        ('_handoff', 'handoff'), ('publish_fixture_launcher', 'fixture'), ('_finish', 'finish'),
-    )),
-    'test_desktop_update_windows_marker': ('marker', (
-        ('_run', 'handoff'), ('publish_fixture_launcher', 'fixture'), ('_finish', 'finish'),
-        ('_protected_pid', 'claim-clock'), ('_creation_time', 'claim-clock'),
-        ('legacy_read', 'legacy-reader'), ('_result', 'result'),
-    )),
-    'test_desktop_update_windows_handoff_lineage': ('lineage', (
-        ('_old_desktop', 'old-desktop'), ('_script', 'spawn'), ('_finish', 'finish'),
-        ('_creation_time', 'claim-clock'), ('_wait_for_log', 'wait-log'),
-    )),
-}
-_TRACE_MODULES.update(dict.fromkeys((
-    'test_desktop_update_windows_marker_bodies',
-    'test_desktop_update_windows_marker_bridge',
-    'test_desktop_update_windows_marker_custody',
-), _TRACE_MODULES['test_desktop_update_windows_marker']))
-_TRACE_MODULES.update(dict.fromkeys((
-    'test_desktop_update_windows_commit_receipts',
-    'test_desktop_update_windows_commit_custody',
-    'test_desktop_update_windows_commit_watchdog',
-), _TRACE_MODULES['test_desktop_update_windows_commit_outcome']))
-_TRACE_STEPS = frozenset({
-    'case', 'handoff', 'fixture', 'finish', 'claim-clock', 'legacy-reader', 'result',
-    'old-desktop', 'spawn', 'wait-log', 'prepare',
-})
-
-_STAGE_LABELS = (
-    (re.compile(r'^(?:claimed|adopted|reclaiming stale) update marker\b'), 'claim'),
-    (re.compile(r'^hand-off start:'), 'start'),
-    (re.compile(r'^update marker names its custodian pid\b'), 'custodian'),
-    (re.compile(r'^process cwd set to install root:'), 'cwd'),
-    (re.compile(r'^running: python\b'), 'update'),
-    (re.compile(r'^hermes update exit code:'), 'exit'),
-    (re.compile(r'^removed update marker \(owned\)'), 'release'),
-)
-_STAGE_ORDER = {name: index for index, (_, name) in enumerate(_STAGE_LABELS)}
-_STAGE_TIMESTAMP = re.compile(r'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)) (.*)$')
-
-
-def _handoff_stage_spans(family: str, output: str) -> list[dict]:
-    """Measure adjacent, known PowerShell milestones; never retain their text."""
-    if family not in {'commit', 'marker'}:
-        return []
-    previous = None
-    spans = []
-    for line in output.splitlines():
-        match = _STAGE_TIMESTAMP.fullmatch(line)
-        if match is None:
-            continue
-        label = next((name for pattern, name in _STAGE_LABELS if pattern.search(match[2])), None)
-        if label is None:
-            continue
-        try:
-            stamp = datetime.fromisoformat(match[1])
-        except ValueError:
-            continue
-        if previous is not None:
-            old_label, old_stamp = previous
-            if _STAGE_ORDER[label] <= _STAGE_ORDER[old_label] or stamp < old_stamp:
-                continue
-            spans.append({'handoff_stage': f'{old_label}-to-{label}', 'family': family,
-                          'elapsed_s': int((stamp - old_stamp).total_seconds())})
-        previous = (label, stamp)
-    return spans
-
-
-def _phase_record(family: str, step: str, edge: str) -> None:
-    # Flush straight to the per-file runner pipe; do not rely on pytest's
-    # per-case captured buffer, which disappears when the file cap kills it.
-    record = {'handoff_phase': step, 'family': family, 'edge': edge,
-              'monotonic_ns': time.monotonic_ns()}
-    try:
-        print(json.dumps(record), flush=True)
-    except (OSError, ValueError):
-        return  # A closed diagnostic pipe must not replace the test result.
-
-
-def trace_handoff_phase(function=None, *, family: str, step: str, _capture=None):
-    """Bracket one harness call, without recording arguments, paths or errors."""
-    if family not in {'commit', 'marker', 'lineage'} or step not in _TRACE_STEPS:
-        raise ValueError('Unknown handoff phase')
-
-    def decorate(call):
-        @wraps(call)
-        def traced(*args, **kwargs):
-            # pytest restarts capture between fixture setup and call. Keep
-            # this disable scope inside the actual call, not only over yield.
-            with _capture.disabled() if _capture is not None else nullcontext():
-                _phase_record(family, step, 'enter')
-                try:
-                    result = call(*args, **kwargs)
-                    if step == 'handoff' and isinstance(result, tuple):
-                        output_index = {'commit': 1, 'marker': 2}.get(family)
-                        if output_index is not None and len(result) > output_index and isinstance(result[output_index], str):
-                            for record in _handoff_stage_spans(family, result[output_index]):
-                                try:
-                                    print(json.dumps(record), flush=True)
-                                except (OSError, ValueError):
-                                    break
-                    return result
-                finally:
-                    _phase_record(family, step, 'exit')
-        return traced
-
-    return decorate if function is None else decorate(function)
-
-
-@contextmanager
-def instrument_handoff_phases(request, monkeypatch):
-    """Only the three native timeout families bypass pytest's output capture."""
-    module = request.module
-    spec = _TRACE_MODULES.get(module.__name__.rsplit('.', 1)[-1])
-    if spec is None:
-        yield
-        return
-    family, helpers = spec
-    owner = getattr(module, '_HANDOFF_TRACE_OWNER', module)
-    capture = request.getfixturevalue('capfd')
-    with monkeypatch.context() as scoped, capture.disabled():
-        for name, step in helpers:
-            target = owner if hasattr(owner, name) else module
-            if not hasattr(target, name):
-                continue  # This protocol group does not exercise that optional helper.
-            traced = trace_handoff_phase(getattr(target, name), family=family, step=step, _capture=capture)
-            scoped.setattr(target, name, traced)
-            if target is not module and hasattr(module, name):
-                scoped.setattr(module, name, traced)
-        _phase_record(family, 'case', 'enter')
-        try:
-            yield
-        finally:
-            _phase_record(family, 'case', 'exit')
-
-
 HOLD_CLI = """
 import os, sys, time
 from pathlib import Path
@@ -184,86 +42,34 @@ def _ps(command: str, timeout: int = 60) -> str:
 
 
 def _creation_time(pid: int) -> str:
-    # The same limited-rights kernel clock, without starting a PowerShell/CIM
-    # observer for each marker. Keep CIM's millisecond truncation exactly.
-    from hermes_cli.update_lock import _FILETIME_UNIX_EPOCH, _windows_create_filetime
-
-    ticks = _windows_create_filetime(pid)
-    if ticks is None:
-        pytest.fail(f'Kernel creation time unavailable for pid {pid}')
-    milliseconds = (ticks - _FILETIME_UNIX_EPOCH) // 10000
-    seconds, remainder = divmod(abs(milliseconds), 1000)
-    sign = '-' if milliseconds < 0 else ''
-    return f'{sign}{seconds}.{remainder:03d}'
+    out = _ps(f"$c = (Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CreationDate; "
+              "[DateTimeOffset]::new($c.ToUniversalTime()).ToUnixTimeMilliseconds().ToString()")
+    return f'{int(out) / 1000:.3f}'
 
 
-def _kernel_process_rows() -> list[tuple[int, str]]:
-    """Read process ids/names without starting PowerShell or consulting WMI."""
-    import ctypes
-    from ctypes import wintypes
-    from hermes_cli.update_lock import _windows_kernel32
+class _ProcessWatch:
+    """A SYNCHRONIZE handle on a process, opened while it lives. The handle pins the pid (Windows
+    cannot hand it to a new process while it is open) and is signalled exactly when the process
+    has exited, so a death that lands asynchronously (a job's kill-on-close) is awaited, not
+    guessed at with a sleep and a pid probe that a recycled pid or a lingering entry fools."""
 
-    class PROCESSENTRY32W(ctypes.Structure):
-        _fields_ = [
-            ('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD),
-            ('th32ProcessID', wintypes.DWORD), ('th32DefaultHeapID', ctypes.c_size_t),
-            ('th32ModuleID', wintypes.DWORD), ('cntThreads', wintypes.DWORD),
-            ('th32ParentProcessID', wintypes.DWORD), ('pcPriClassBase', ctypes.c_long),
-            ('dwFlags', wintypes.DWORD), ('szExeFile', ctypes.c_wchar * 260),
-        ]
+    def __init__(self, pid: int) -> None:
+        import ctypes
+        from ctypes import wintypes
+        self._k = ctypes.WinDLL('kernel32', use_last_error=True)
+        self._k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self._k.OpenProcess.restype = wintypes.HANDLE
+        self._k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        self._k.WaitForSingleObject.restype = wintypes.DWORD
+        self._k.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._handle = self._k.OpenProcess(0x00100000 | 0x1000, False, pid)   # SYNCHRONIZE | QUERY_LIMITED
+        assert self._handle, f'could not open pid {pid} (winerror={ctypes.get_last_error()})'
 
-    kernel32 = _windows_kernel32()
-    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    for walk in (kernel32.Process32FirstW, kernel32.Process32NextW):
-        walk.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-        walk.restype = wintypes.BOOL
-    snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)
-    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
-        pytest.fail('Kernel process snapshot unavailable')
-    rows = []
-    try:
-        entry = PROCESSENTRY32W()
-        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-        found = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
-        while found:
-            rows.append((int(entry.th32ProcessID), entry.szExeFile))
-            found = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
-        if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES is the sole normal end.
-            pytest.fail('Kernel process enumeration did not complete')
-    finally:
-        kernel32.CloseHandle(snapshot)
-    return rows
+    def exited_within(self, seconds: float) -> bool:
+        return self._k.WaitForSingleObject(self._handle, int(seconds * 1000)) == 0   # WAIT_OBJECT_0
 
-
-def _select_protected_pid(rows, open_process, close_handle) -> int:
-    names = ('csrss.exe', 'smss.exe', 'wininit.exe', 'services.exe', 'lsass.exe', 'MsMpEng.exe')
-    for pid, name in rows:
-        if name not in names:
-            continue
-        full = limited = None
-        try:
-            full = open_process(0x0400, False, pid)
-            limited = open_process(0x1000, False, pid)
-        finally:
-            for handle in (full, limited):
-                if handle:
-                    close_handle(handle)
-        if limited and not full:
-            return pid
-    pytest.fail('No process grants only limited query rights')
-
-
-def _protected_pid() -> int:
-    from hermes_cli.update_lock import _windows_kernel32
-
-    kernel32 = _windows_kernel32()
-    return _select_protected_pid(_kernel_process_rows(), kernel32.OpenProcess, kernel32.CloseHandle)
-
-
-def _alive(pid: int) -> bool:
-    return str(pid) in subprocess.run(['tasklist', '/FI', f'PID eq {pid}', '/NH'],
-                                      capture_output=True, text=True, check=False).stdout
+    def close(self) -> None:
+        self._k.CloseHandle(self._handle)
 
 
 def _dead_pid() -> int:
@@ -287,19 +93,8 @@ def _finish(proc: subprocess.Popen, timeout: int = 120) -> tuple[int, str]:
     try:
         out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        try:
-            subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)],
-                           capture_output=True, check=False, timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.kill()  # Only the Popen owned by this test; no unrelated PID discovery.
-        try:
-            out, _ = proc.communicate(timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                out, _ = proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                pytest.fail('hand-off process output did not close after bounded cleanup')
+        subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], capture_output=True, check=False)
+        out, _ = proc.communicate()
         pytest.fail(f'hand-off did not finish within {timeout}s: {out}')
     return proc.returncode, out
 
@@ -356,3 +151,28 @@ def _wait_for_log(home: Path, needle: str, timeout: int = 90) -> str:
         assert time.monotonic() < deadline, f'{needle!r} never logged: {_log(home)}'
         time.sleep(0.1)
     return _log(home)
+
+
+def _hold_against_writers(path: Path) -> int:
+    """Open ``path`` the way a scanner or a .NET reader does: read access, shared for reading only,
+    so every append fails with a sharing violation until the handle closes."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    generic_read, file_share_read, open_existing = 0x80000000, 0x1, 3
+    handle = kernel32.CreateFileW(str(path), generic_read, file_share_read, None, open_existing, 0, None)
+    assert handle not in (None, wintypes.HANDLE(-1).value), ctypes.get_last_error()
+    return handle
+
+
+def _release(handle: int) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    assert kernel32.CloseHandle(handle)

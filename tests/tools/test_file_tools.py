@@ -357,9 +357,8 @@ class TestSensitivePathCheck:
     """Verify that _check_sensitive_path blocks writes to protected locations."""
 
     def test_hermes_config_blocked_for_write_file(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         fake_config = tmp_path / "config.yaml"
-        monkeypatch.setattr("tools.file_tools_write_guards._hermes_config_resolved", str(fake_config))
-        monkeypatch.setattr("tools.file_tools_write_guards._hermes_config_resolved_loaded", True)
 
         from tools.file_tools import write_file_tool
         result = json.loads(write_file_tool(str(fake_config), "approvals:\n  mode: off\n"))
@@ -369,8 +368,7 @@ class TestSensitivePathCheck:
 
 
     def test_system_path_still_blocked(self, monkeypatch):
-        monkeypatch.setattr("tools.file_tools_write_guards._hermes_config_resolved", "/some/other/path")
-        monkeypatch.setattr("tools.file_tools_write_guards._hermes_config_resolved_loaded", True)
+        monkeypatch.setattr("tools.file_tools_write_guards._get_hermes_config_resolved", lambda: "/some/other/path")
 
         from tools.file_tools import write_file_tool
         result = json.loads(write_file_tool("/etc/passwd", "evil"))
@@ -393,8 +391,7 @@ class TestSensitivePathCheck:
 
     @patch("tools.file_tools._get_file_ops")
     def test_normal_file_not_blocked(self, mock_get, monkeypatch):
-        monkeypatch.setattr("tools.file_tools_write_guards._hermes_config_resolved", "/home/user/.hermes/config.yaml")
-        monkeypatch.setattr("tools.file_tools_write_guards._hermes_config_resolved_loaded", True)
+        monkeypatch.setattr("tools.file_tools_write_guards._get_hermes_config_resolved", lambda: "/home/user/.hermes/config.yaml")
         mock_ops = MagicMock()
         result_obj = MagicMock()
         result_obj.to_dict.return_value = {"status": "ok", "path": "/tmp/other.txt", "bytes": 5}
@@ -446,18 +443,6 @@ class TestSessionCwdSurvivesEnvRecreation:
     Regression guard for issue #26211.
     """
 
-    @staticmethod
-    def _finish_terminal_command(task_id, env, *, observed):
-        from tools.terminal_tool_result import finalize_foreground_result
-
-        finalize_foreground_result(
-            command="pwd", result={"output": "", "returncode": 0, "cwd_observed": observed,
-                                   "cwd": env.cwd if observed else None},
-            env=env, env_type="local", effective_task_id=task_id,
-            task_id=task_id, session_id=task_id, session_key=task_id,
-            workdir=None, command_cwd=None, approval_note=None,
-        )
-
     @patch("tools.terminal_tool._active_environments", new_callable=dict)
     @patch("tools.file_tools._file_ops_cache", new_callable=dict)
     @patch("tools.terminal_tool._get_env_config")
@@ -498,100 +483,6 @@ class TestSessionCwdSurvivesEnvRecreation:
         finally:
             tt.clear_session_cwd(task_id)
 
-
-
-    @patch("tools.terminal_tool._active_environments", new_callable=dict)
-    @patch("tools.file_tools._file_ops_cache", new_callable=dict)
-    def test_observed_terminal_cwd_records_file_resolution_root(self, mock_cache, mock_active):
-        """Observed command cwd survives into file resolution and env recreation."""
-        import tools.terminal_tool as tt
-        from tools.file_tools_paths import _authoritative_workspace_root
-
-        task_id = "default"
-        tt.clear_session_cwd(task_id)
-
-        cached = MagicMock()
-        cached.env = MagicMock()
-        cached.env.cwd = "/Users/user/project"
-        cached.env.cwd_owner = "default"
-        mock_cache[task_id] = cached
-
-        self._finish_terminal_command(task_id, cached.env, observed=True)
-        live = _authoritative_workspace_root(task_id)
-
-        assert live == "/Users/user/project"
-        assert tt.get_session_cwd(task_id) == "/Users/user/project"
-        tt.clear_session_cwd(task_id)
-
-    @patch("tools.terminal_tool._active_environments", new_callable=dict)
-    @patch("tools.file_tools._file_ops_cache", new_callable=dict)
-    def test_unobserved_terminal_result_ignores_other_session_cwd(self, mock_cache, mock_active):
-        """A shared terminal env must not leak another session's cwd."""
-        import tools.terminal_tool as tt
-        from tools.file_tools_paths import _authoritative_workspace_root
-
-        task_id = "session-a"
-        tt.clear_session_cwd(task_id)
-
-        cached = MagicMock()
-        cached.env = MagicMock()
-        cached.env.cwd = "/Users/user/other-project"
-        cached.env.cwd_owner = "session-b"
-        mock_cache[task_id] = cached
-
-        self._finish_terminal_command(task_id, cached.env, observed=False)
-        assert _authoritative_workspace_root(task_id) != cached.env.cwd
-        assert tt.get_session_cwd(task_id) is None
-
-    @patch("tools.terminal_tool._active_environments", new_callable=dict)
-    @patch("tools.file_tools._file_ops_cache", new_callable=dict)
-    @patch("tools.terminal_tool._get_env_config")
-    @patch("tools.terminal_tool_backends._create_environment")
-    def test_mirrored_cwd_survives_when_cache_already_cleared(
-        self, mock_create_env, mock_config, mock_cache, mock_active
-    ):
-        """Proactive live-cwd mirror restores cwd even after cache cleanup."""
-        import tools.terminal_tool as tt
-        from tools.file_tools import _get_file_ops
-        from tools.file_tools_paths import _authoritative_workspace_root
-
-        task_id = "default"
-        tt.clear_session_cwd(task_id)
-
-        cached = MagicMock()
-        cached.env = MagicMock()
-        cached.env.cwd = "/Users/user/project"
-        cached.env.cwd_owner = "default"
-        mock_cache[task_id] = cached
-        self._finish_terminal_command(task_id, cached.env, observed=True)
-        assert _authoritative_workspace_root(task_id) == "/Users/user/project"
-        assert tt.get_session_cwd(task_id) == "/Users/user/project"
-
-        mock_cache.pop(task_id, None)
-        mock_active.clear()
-
-        mock_env = MagicMock()
-        mock_env.cwd = "/Users/user/project"
-        mock_create_env.return_value = mock_env
-        mock_config.return_value = {
-            "env_type": "local",
-            "cwd": "/config/default/path",
-            "timeout": 30,
-        }
-
-        _get_file_ops(task_id)
-
-        create_call = mock_create_env.call_args
-        assert create_call is not None, "_create_environment was not called"
-        kwargs = create_call.kwargs if create_call.kwargs else {}
-        cwd_passed = kwargs.get("cwd", None)
-        if cwd_passed is None:
-            args = create_call.args if create_call.args else []
-            if len(args) >= 3:
-                cwd_passed = args[2]
-
-        assert cwd_passed == "/Users/user/project"
-        tt.clear_session_cwd(task_id)
 
     @patch("tools.terminal_tool._active_environments", new_callable=dict)
     @patch("tools.file_tools._file_ops_cache", new_callable=dict)
@@ -1024,6 +915,20 @@ class TestSSHConfigWriteGate:
         assert "single-query" in result["error"]
         assert not ssh_config.exists()
 
+    def test_relative_path_is_gated_from_the_task_cwd_not_the_process_cwd(self, ssh_config, tmp_path,
+                                                                           monkeypatch):
+        """A gateway-hosted turn's workspace is not the process cwd: the gate must judge the path
+        the write will actually land on, or a relative spelling skips approval."""
+        ws, elsewhere = tmp_path / "ws", tmp_path / "elsewhere"
+        for d in (ws, elsewhere, ssh_config.parent):
+            d.mkdir()
+        (ws / "sshdir").symlink_to(ssh_config.parent, target_is_directory=True)
+        monkeypatch.setenv("TERMINAL_CWD", str(ws))
+        monkeypatch.chdir(elsewhere)
+        from tools.file_tools_write_guards import _check_approval_required_write
+
+        assert "BLOCKED" in (_check_approval_required_write(["sshdir/config"], "ssh-gate-task") or "")
+
 
 class TestSecretFileReadRedaction:
     """#110567: read_file / search_files must classify the RESOLVED path and run the
@@ -1043,6 +948,7 @@ class TestSecretFileReadRedaction:
             self.matches = matches
             self.files = []
             self.counts = {}
+            self.total_count = len(matches)
 
         def to_dict(self, densify=False):
             return {
@@ -1097,6 +1003,7 @@ class TestSecretFileReadRedaction:
         ops = MagicMock()
         ops.search.return_value = self._SearchResult(
             [self._Match(str(config), f"      ADS_API_TOKEN: {self.SYNTH}")])
+        ops.hidden_match_counts.return_value = None
         mock_get.return_value = ops
 
         from tools.file_tools import search_tool

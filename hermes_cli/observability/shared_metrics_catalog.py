@@ -12,12 +12,12 @@ import functools
 import logging
 import re
 from pathlib import Path
-from hermes_cli.diagnostic_logging import PrivateDiagnosticLogger
+
+from hermes_cli._startup_fast import project_root_str
 
 logger = logging.getLogger(__name__)
-_failure_logger = PrivateDiagnosticLogger(__name__)
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+_REPO_ROOT = Path(project_root_str())
 
 CUSTOM = "custom"
 
@@ -133,7 +133,9 @@ def custom_provider_aliases() -> frozenset[str]:
 @functools.cache
 def bundled_platform_names() -> frozenset[str]:
     """Messaging platforms Hermes ships as ``plugins/platforms/<name>`` (the dir is the registered name)."""
-    root = _REPO_ROOT / "plugins" / "platforms"
+    from hermes_cli.plugins import get_bundled_plugins_dir
+
+    root = get_bundled_plugins_dir() / "platforms"
     try:
         return frozenset(p.name.lower() for p in root.iterdir() if (p / "plugin.yaml").is_file())
     except OSError:
@@ -212,8 +214,7 @@ def slash_command_metric_name(raw: object) -> str:
         from hermes_cli.commands import resolve_command
 
         command = resolve_command(name)
-    except Exception as exc:
-        _failure_logger.warning("Shared-metrics core command lookup failed; retaining extension fallback", exc_info=exc)
+    except Exception:
         command = None
     if command is not None and command.name in _safe(slash_command_names):
         return command.name
@@ -226,8 +227,8 @@ def slash_command_metric_name(raw: object) -> str:
 
         if get_plugin_command_handler(name) is not None:
             return "plugin"
-    except Exception as exc:
-        _failure_logger.warning("Shared-metrics extension lookup failed; retaining anonymous classification", exc_info=exc)
+    except Exception:
+        pass
     return "unknown"
 
 
@@ -277,8 +278,7 @@ def _models_dev_provider(name: str) -> bool:
         from agent.models_dev import get_provider_info
 
         return get_provider_info(name, allow_network=False) is not None
-    except Exception as exc:
-        _failure_logger.warning("Shared-metrics provider cache lookup failed; retaining custom classification", exc_info=exc)
+    except Exception:
         return False
 
 

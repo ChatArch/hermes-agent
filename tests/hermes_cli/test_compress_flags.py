@@ -108,3 +108,28 @@ def test_preview_is_side_effect_free():
     before = [dict(m) for m in hist]
     summarize_compress_preview(hist, True, 1, None, 10)
     assert hist == before
+
+
+def test_local_fallback_only_requires_explicit_compressor_support() -> None:
+    """The rescue flag must not be hidden inside **kwargs-only plugin signatures."""
+    from agent.conversation_compression import _supported_compression_kwargs
+
+    def _kwargs_only_compress(messages, **kwargs):
+        return messages
+
+    def _explicit_local_compress(messages, local_fallback_only=False, **kwargs):
+        return messages
+
+    common = {
+        "current_tokens": 120_000,
+        "focus_topic": None,
+        "force": True,
+        "memory_context": "",
+        "local_fallback_only": True,
+    }
+
+    kwargs_only = _supported_compression_kwargs(_kwargs_only_compress, **common)
+    explicit = _supported_compression_kwargs(_explicit_local_compress, **common)
+
+    assert "local_fallback_only" not in kwargs_only
+    assert explicit["local_fallback_only"] is True

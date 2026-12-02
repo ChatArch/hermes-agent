@@ -35,25 +35,6 @@ except ImportError:
 class TestToolResolution:
     """Verify get_tool_definitions returns all expected tools for eval."""
 
-    def test_terminal_and_file_toolsets_resolve_all_tools(self):
-        """Terminal and file toolsets retain required tools across deferral policies."""
-        from unittest.mock import patch as _patch
-
-        from model_tools import get_tool_definitions
-        from tools.tool_search import ToolSearchConfig
-
-        # Pin the RESOLUTION contract independent of deferral policy —
-        # #97979 defers process_manage by default (legacy defer: [] override).
-        _legacy = ToolSearchConfig.from_raw({"enabled": "on", "defer": []})
-        with _patch("tools.tool_search.load_config", return_value=_legacy), \
-             _patch("tools.tool_search.load_config_readonly", return_value=_legacy):
-            tools = get_tool_definitions(
-                enabled_toolsets=["terminal", "file"],
-                quiet_mode=True,
-            )
-        names = {t["function"]["name"] for t in tools}
-        required = {"terminal", "process_manage", "ssh_mode", "read_file", "write_file", "search_files", "patch"}
-        assert required <= names, f"Missing required tools: {required - names}"
 
     def test_terminal_tool_present(self):
         """The terminal tool must be present (not silently dropped)."""
@@ -133,7 +114,7 @@ class TestCwdHandling:
         config = _tt_mod._get_env_config()
         assert config["cwd"] == "/vercel/sandbox"
 
-    @pytest.mark.parametrize("backend", ["modal", "docker", "singularity", "daytona"])
+    @pytest.mark.parametrize("backend", ["modal", "docker", "daytona"])
     def test_default_cwd_is_root_for_container_backends(self, backend, monkeypatch):
         """Container backends should default to /root, not ~."""
         monkeypatch.setenv("TERMINAL_ENV", backend)
@@ -283,6 +264,10 @@ class TestDockerHostBindApproval:
         assert _tt_mod._docker_has_host_access(
             {"env_type": "docker", "host_cwd": "/home/u/p",
              "docker_mount_cwd_to_workspace": True}) is True
+        # Flag on without a launch-dir host_cwd: a session workspace may still be bound.
+        assert _tt_mod._docker_has_host_access(
+            {"env_type": "docker", "host_cwd": None,
+             "docker_mount_cwd_to_workspace": True}) is True
         # Windows host path -> host access.
         assert _tt_mod._docker_has_host_access(
             {"env_type": "docker", "docker_volumes": ["C:\\Users:/data"]}) is True
@@ -296,7 +281,6 @@ class TestDockerHostBindApproval:
         assert A._should_skip_container_guards("docker", has_host_access=False) is True
         assert A._should_skip_container_guards("docker", has_host_access=True) is False
         assert A._should_skip_container_guards("modal", has_host_access=True) is True
-        assert A._should_skip_container_guards("singularity") is True
         assert A._should_skip_container_guards("daytona") is True
         assert A._should_skip_container_guards("local") is False
 

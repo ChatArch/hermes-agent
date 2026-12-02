@@ -87,67 +87,6 @@ def _make_mock_daytona_env():
     env._daytona = MagicMock()
     return env
 
-
-
-class TestSSHNoDefaultHermesSync:
-    """SSH targets are real machines; default SSH execution must not sync ~/.hermes."""
-
-    def test_ssh_environment_does_not_sync_local_hermes_by_default(self, monkeypatch):
-        monkeypatch.setattr(ssh_env.shutil, "which", lambda _name: "/usr/bin/ssh")
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "_establish_connection", lambda self: None)
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "_detect_remote_home", lambda self: "/home/u")
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "init_session", lambda self: None)
-
-        calls = []
-
-        def forbidden_remote_dirs(self):
-            calls.append("ensure_remote_dirs")
-            raise AssertionError("default SSH must not create remote ~/.hermes dirs")
-
-        class ForbiddenSyncManager:
-            def __init__(self, **kwargs):
-                calls.append("FileSyncManager")
-                raise AssertionError("default SSH must not instantiate FileSyncManager")
-
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "_ensure_remote_dirs", forbidden_remote_dirs)
-        monkeypatch.setattr(ssh_env, "FileSyncManager", ForbiddenSyncManager)
-
-        env = SSHEnvironment(host="h", user="u")
-        env._before_execute()
-        env.cleanup()
-
-        assert env._sync_manager is None
-        assert calls == []
-
-    def test_ssh_environment_sync_is_explicit_opt_in_only(self, monkeypatch):
-        monkeypatch.setattr(ssh_env.shutil, "which", lambda _name: "/usr/bin/ssh")
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "_establish_connection", lambda self: None)
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "_detect_remote_home", lambda self: "/home/u")
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "_ensure_remote_dirs", lambda self: None)
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "init_session", lambda self: None)
-
-        calls = []
-
-        class TrackingSyncManager:
-            def __init__(self, **kwargs):
-                calls.append("init")
-
-            def sync(self, **kwargs):
-                calls.append("sync")
-
-            def sync_back(self):
-                calls.append("sync_back")
-
-        monkeypatch.setattr(ssh_env, "FileSyncManager", TrackingSyncManager)
-
-        env = SSHEnvironment(host="h", user="u", sync_hermes_files=True)
-        env._before_execute()
-        env.control_socket = Path("/nonexistent/socket")
-        env.cleanup()
-
-        assert calls == ["init", "sync", "sync"]
-
-
 # =====================================================================
 # SSH bulk download
 # =====================================================================
@@ -204,36 +143,6 @@ class TestSSHBulkDownload:
 class TestSSHCleanup:
     """Verify SSH cleanup() calls sync_back() before closing ControlMaster."""
 
-    def test_ssh_cleanup_calls_sync_back(self, monkeypatch):
-        """cleanup() should call sync_back() before SSH control socket teardown."""
-        monkeypatch.setattr(ssh_env.shutil, "which", lambda _name: "/usr/bin/ssh")
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "_establish_connection", lambda self: None)
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "_detect_remote_home", lambda self: "/home/u")
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "_ensure_remote_dirs", lambda self: None)
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "init_session", lambda self: None)
-
-        call_order = []
-
-        class TrackingSyncManager:
-            def __init__(self, **kwargs):
-                pass
-
-            def sync(self, **kw):
-                pass
-
-            def sync_back(self):
-                call_order.append("sync_back")
-
-        monkeypatch.setattr(ssh_env, "FileSyncManager", TrackingSyncManager)
-
-        env = SSHEnvironment(host="h", user="u", sync_hermes_files=True, sync_back_on_cleanup=True)
-        # Ensure control_socket does not exist so cleanup skips the SSH exit call
-        env.control_socket = Path("/nonexistent/socket")
-
-        env.cleanup()
-
-        assert "sync_back" in call_order
-
     def test_ssh_cleanup_calls_sync_back_before_control_exit(self, monkeypatch):
         """sync_back() must run before the ControlMaster exit command."""
         monkeypatch.setattr(ssh_env.shutil, "which", lambda _name: "/usr/bin/ssh")
@@ -256,7 +165,7 @@ class TestSSHCleanup:
 
         monkeypatch.setattr(ssh_env, "FileSyncManager", TrackingSyncManager)
 
-        env = SSHEnvironment(host="h", user="u", sync_hermes_files=True, sync_back_on_cleanup=True)
+        env = SSHEnvironment(host="h", user="u")
 
         # Create a fake control socket so cleanup tries the SSH exit
         import tempfile
@@ -396,63 +305,3 @@ class TestDaytonaCleanup:
 # =====================================================================
 # FileSyncManager wiring: bulk_download_fn passed by each backend
 # =====================================================================
-
-
-class TestBulkDownloadWiring:
-    """Verify each backend passes bulk_download_fn to FileSyncManager."""
-
-    def test_ssh_passes_bulk_download_fn(self, monkeypatch):
-        """SSHEnvironment should pass _ssh_bulk_download to FileSyncManager."""
-        monkeypatch.setattr(ssh_env.shutil, "which", lambda _name: "/usr/bin/ssh")
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "_establish_connection", lambda self: None)
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "_detect_remote_home", lambda self: "/root")
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "_ensure_remote_dirs", lambda self: None)
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "init_session", lambda self: None)
-
-        captured_kwargs = {}
-
-        class CaptureSyncManager:
-            def __init__(self, **kwargs):
-                captured_kwargs.update(kwargs)
-
-            def sync(self, **kw):
-                pass
-
-        monkeypatch.setattr(ssh_env, "FileSyncManager", CaptureSyncManager)
-
-        SSHEnvironment(host="h", user="u", sync_hermes_files=True)
-
-        assert "bulk_download_fn" in captured_kwargs
-        assert callable(captured_kwargs["bulk_download_fn"])
-
-
-    def test_daytona_passes_bulk_download_fn(self, monkeypatch):
-        """DaytonaEnvironment should pass _daytona_bulk_download to FileSyncManager."""
-        captured_kwargs = {}
-
-        def capture_fsm(**kwargs):
-            captured_kwargs.update(kwargs)
-            return type("M", (), {"sync": lambda self, **k: None})()
-
-        monkeypatch.setattr(daytona_env, "FileSyncManager", capture_fsm)
-
-        env = object.__new__(daytona_env.DaytonaEnvironment)
-        env._sandbox = MagicMock()
-        env._remote_home = "/root"
-        env._lock = __import__("threading").Lock()
-        env._persistent = True
-        env._task_id = "test"
-        env._daytona = MagicMock()
-
-        # Replicate the wiring done in __init__
-        from tools.environments.file_sync import iter_sync_files
-        env._sync_manager = daytona_env.FileSyncManager(
-            get_files_fn=lambda: iter_sync_files(f"{env._remote_home}/.hermes"),
-            upload_fn=env._daytona_upload,
-            delete_fn=env._daytona_delete,
-            bulk_upload_fn=env._daytona_bulk_upload,
-            bulk_download_fn=env._daytona_bulk_download,
-        )
-
-        assert "bulk_download_fn" in captured_kwargs
-        assert callable(captured_kwargs["bulk_download_fn"])

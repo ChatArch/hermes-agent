@@ -195,34 +195,6 @@ class TestSSHBulkUpload:
         mock_ssh.kill.assert_called_once()
 
 
-class TestSSHBulkUploadWiring:
-    """Verify bulk_upload_fn is wired into FileSyncManager."""
-
-    def test_filesyncmanager_receives_bulk_upload_fn(self, monkeypatch):
-        """SSHEnvironment should pass _ssh_bulk_upload to FileSyncManager."""
-        monkeypatch.setattr(ssh_env.shutil, "which", lambda _name: "/usr/bin/ssh")
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "_establish_connection", lambda self: None)
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "_detect_remote_home", lambda self: "/root")
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "_ensure_remote_dirs", lambda self: None)
-        monkeypatch.setattr(ssh_env.SSHEnvironment, "init_session", lambda self: None)
-
-        captured_kwargs = {}
-
-        class FakeSyncManager:
-            def __init__(self, **kwargs):
-                captured_kwargs.update(kwargs)
-
-            def sync(self, **kw):
-                pass
-
-        monkeypatch.setattr(ssh_env, "FileSyncManager", FakeSyncManager)
-
-        SSHEnvironment(host="h", user="u", sync_hermes_files=True)
-
-        assert "bulk_upload_fn" in captured_kwargs
-        assert captured_kwargs["bulk_upload_fn"] is not None
-        # Should be the bound method
-        assert callable(captured_kwargs["bulk_upload_fn"])
 
 
 

@@ -34,6 +34,7 @@ import time
 MIN_FREE = 512 * 1024 * 1024
 FORMAT = "hermes-session-retention-v1"
 TABLES = ("system_prompts", "sessions", "messages", "session_model_usage")
+RESTRICTED_COORDINATION_TABLES = ("session_admissions", "worker_executions")
 
 
 def canonical_schema(connection):
@@ -50,6 +51,8 @@ def canonical_schema(connection):
             raise RuntimeError("Unsupported table identifier")
         for fk in connection.execute(f'PRAGMA foreign_key_list("{name}")'):
             if fk[2] in {"sessions", "messages"} and name not in TABLES:
+                if name in RESTRICTED_COORDINATION_TABLES and str(fk[6] or "").upper() == "RESTRICT":
+                    continue
                 raise RuntimeError(f"Unarchived foreign-key dependency: {name}")
     return result
 
@@ -85,14 +88,21 @@ def unportable(value):
     return value
 
 
-def native():
+def _support():
     try:
-        from hermes_state import SessionDB
-        from hermes_state_maintenance import SessionMaintenanceMixin
-        from hermes_state_common import _sql_session_last_active
+        from persistence_assembly import sqlite_retention_support  # health: allow PLC0415 -- standalone CLI lazily loads repo runtime
     except ImportError as exc:
         raise RuntimeError("Run in the checkout's configured Hermes Python environment") from exc
-    return SessionDB, SessionMaintenanceMixin, _sql_session_last_active
+    return sqlite_retention_support()
+
+
+def native():
+    support = _support()
+    return (
+        support["AUTO_PRUNE_STALE_OPEN_SOURCES"],
+        support["prune_where"],
+        support["sql_session_last_active"],
+    )
 
 
 def cutoff_value(text):
@@ -164,25 +174,25 @@ def readonly(path):
 
 
 def offline(path, exclude=None):
-    from hermes_state_holders import held_store_refusal, in_process_state_db_holders
-    from hermes_state_readpool import _read_budget_for
-    refusal = held_store_refusal(path, command="retention", force_hint=None)
-    if refusal:
-        raise RuntimeError(refusal)
-    if in_process_state_db_holders(path, exclude=exclude):
+    support = _support()
+    held_store_refusal = support["held_store_refusal"]
+    if support["in_process_state_db_holders"](path, exclude=exclude):
         raise RuntimeError("Another in-process SessionDB holds the source store")
     # The generation registry omits direct SessionDB instances. The shared read
     # budget registers every open handle, including read-only siblings.
-    budget = _read_budget_for(path)
+    budget = support["read_budget_for"](path)
     with budget._lock:
         if any(member is not exclude and member._conn is not None for member in budget._members):
             raise RuntimeError("Another in-process SessionDB holds the source store")
+    refusal = held_store_refusal(path, command="retention", force_hint=None)
+    if refusal:
+        raise RuntimeError(refusal)
 
 
 def candidates(connection, cutoff, include_stale_open=False, only_id=None, include_stale_messaging=False):
     """Native retention predicate plus conservative guards on whole parent graphs."""
-    SessionDB, Maintenance, recency = native()
-    where, params = Maintenance()._prune_where(None, None, {
+    stale_open_sources, prune_where, recency = native()
+    where, params = prune_where(None, None, {
         "last_active_before": cutoff, "archived": None,
     }, whole_lineages=False)
     # Recent creation is protected even when inherited activity predates it.
@@ -191,7 +201,7 @@ def candidates(connection, cutoff, include_stale_open=False, only_id=None, inclu
     if include_stale_messaging:
         where = where.replace("s.ended_at IS NOT NULL", "1=1")
     elif include_stale_open:
-        sources = SessionDB._AUTO_PRUNE_STALE_OPEN_SOURCES
+        sources = stale_open_sources
         replacement = "(s.ended_at IS NOT NULL OR s.source IN (" + ",".join("?" for _ in sources) + "))"
         where = where.replace("s.ended_at IS NOT NULL", replacement)
         params = [*sources, *params]
@@ -208,6 +218,9 @@ def candidates(connection, cutoff, include_stale_open=False, only_id=None, inclu
         "SELECT session_id FROM compression_locks WHERE expires_at > ?", (now,))}
     guarded.update(row[0] for row in connection.execute(
         "SELECT conversation_id FROM session_turn_leases WHERE expires_at > ?", (now,)))
+    for tbl, col in (("session_admissions", "target_session_id"), ("worker_executions", "session_id")):
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone():
+            guarded.update(row[0] for row in connection.execute(f"SELECT DISTINCT {col} FROM {tbl}"))
     for routing in connection.execute("SELECT entry_json FROM gateway_routing WHERE updated_at >= ?", (cutoff,)):
         entry = json.loads(routing[0])
         if not isinstance(entry, dict) or not isinstance(entry.get("session_id"), str):
@@ -247,7 +260,7 @@ def candidates(connection, cutoff, include_stale_open=False, only_id=None, inclu
 
 
 def records(connection, sid):
-    SessionDB, _, _ = native()
+    native()
     row = connection.execute(
         "SELECT s.*, COALESCE(sp.prompt,s.system_prompt) AS _system_prompt_resolved, "
         "COALESCE(tp.prompt,s.tool_names) AS _tool_names_resolved FROM sessions s "
@@ -255,7 +268,8 @@ def records(connection, sid):
         "LEFT JOIN system_prompts tp ON tp.hash=s.tool_names WHERE s.id=?", (sid,)).fetchone()
     if row is None:
         raise RuntimeError(f"Session disappeared: {sid}")
-    metadata = SessionDB._session_row_dict(row)
+    support = _support()
+    metadata = support["session_row_dict"](row)
     raw_session = dict(row)
     raw_session.pop("_system_prompt_resolved", None)
     raw_session.pop("_tool_names_resolved", None)
@@ -271,14 +285,10 @@ def records(connection, sid):
         parent = raw_session_record["storage"].get("parent_session_id")
     yield {"type": "session", "data": portable(metadata), "storage": portable(raw_session),
            "prompts": portable(prompts), "dependencies": list(reversed(dependencies))}
-    # The native decoder is stateless; borrowing its class avoids any live DB opener.
-    from hermes_state_messages import SessionMessagesMixin
-    class Decoder(SessionMessagesMixin):
-        _CONTENT_JSON_PREFIX = SessionDB._CONTENT_JSON_PREFIX
-    decoder = Decoder()
+    row_to_message_dict = support["row_to_message_dict"]
     for row in connection.execute("SELECT * FROM messages WHERE session_id=? ORDER BY id", (sid,)):
-        yield {"type": "message", "data": portable(decoder._row_to_message_dict(
-            row, warn_context="retention backup", summary_flag=True)), "storage": portable(dict(row))}
+        yield {"type": "message", "data": portable(row_to_message_dict(
+            None, row, warn_context="retention backup", summary_flag=True)), "storage": portable(dict(row))}
     for row in connection.execute("SELECT * FROM session_model_usage WHERE session_id=? "
                                   "ORDER BY model,billing_provider,billing_base_url,billing_mode,task", (sid,)):
         yield {"type": "usage", "storage": portable(dict(row))}
@@ -430,14 +440,15 @@ def apply(args):
     with readonly(args.db) as connection:
         if canonical_schema(connection) != manifest["schema"]:
             raise RuntimeError("Canonical schema changed after backup")
-    SessionDB, _, _ = native()
-    db = SessionDB(db_path=args.db)
+    conn = sqlite3.connect(str(args.db), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.isolation_level = None
     receipt = directory / "apply.jsonl"
     fd = os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
         with os.fdopen(fd, "ab") as journal:
             for entry in manifest["entries"]:
-                offline(args.db, exclude=db)
+                offline(args.db)
                 # A single huge session can generate a large rollback journal/WAL.
                 # Conservative refusal leaves its verified backup and source intact.
                 free_space(args.db, extra=entry["uncompressed_bytes"] * 4)
@@ -450,7 +461,7 @@ def apply(args):
                     sid = entry["id"]
                     if sid not in selected:
                         return "retained_or_already_absent"
-                    if db._guarded_ids(connection, [sid]):
+                    if _support()["guarded_ids"](None, connection, [sid]):
                         return "retained_active_guard"
                     if snapshot_digest(connection, sid) != (
                             entry["snapshot_sha256"], entry["messages"], entry["uncompressed_bytes"]):
@@ -472,15 +483,19 @@ def apply(args):
                         return 0
                     except (OSError, RuntimeError):
                         return 1
-                db._conn.set_progress_handler(disk_guard, 10000)
+                conn.set_progress_handler(disk_guard, 10000)
                 try:
-                    status = db._execute_write(delete_one)
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        status = delete_one(conn)
+                        conn.execute("COMMIT")
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
                 finally:
-                    db._conn.set_progress_handler(None, 0)
+                    conn.set_progress_handler(None, 0)
                 # Offline checkpoint bounds WAL growth; never VACUUM/rewrite the DB.
-                with db._lock:
-                    checkpoint = db._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                    db._record_db_file_identity()
+                checkpoint = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
                 journal.write(encoded({"id": entry["id"], "status": status, "at": time.time(),
                                        "checkpoint": list(checkpoint)}))
                 journal.flush()
@@ -489,7 +504,7 @@ def apply(args):
                     raise RuntimeError("Offline checkpoint was busy; stopped before next session")
                 free_space(args.db)
     finally:
-        db.close()
+        conn.close()
     print(json.dumps({"receipt": str(receipt), "vacuum": False,
                       "note": "Freed DB pages are reusable; main-file size normally does not shrink. Transcript files retained."}))
 

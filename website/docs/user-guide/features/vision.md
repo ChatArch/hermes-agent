@@ -155,27 +155,7 @@ powershell.exe -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms;
 
 Text can sometimes still bridge through terminal paste or OSC52, but image clipboard access and local screenshot temp paths remain tied to the machine running Hermes.
 
-### Images on an SSH execution backend
-
-Clipboard access is separate from reading a file already on the server. In a gateway session bound with `/ssh use <alias>`, `vision_analyze` resolves ordinary image paths against the **effective session/task backend**, not the gateway process's default terminal backend. Absolute paths, paths relative to the backend cwd, and `~/` paths are supported without switching the session to Local.
-
-For explicit ownership:
-
-- `ssh://<current-alias>/absolute/path.png` reads from the currently bound target. A different alias, credentials, port, query, or fragment is rejected; the URI does not authorize another connection.
-- `file:///absolute/gateway/cache/path.png` denotes a gateway-local image. During remote execution, host reads remain confined to the existing media-cache allowlist. A missing or denied gateway resource is not retried against the remote filesystem.
-- HTTP(S) and `data:` image sources retain their existing behavior.
-
-The SSH reader reuses the existing bounded artifact transfer: canonical regular-file checks, protected-path screening, size/time limits, and temporary-file cleanup. Only the requested media bytes cross to the gateway for decoding and model input; no checkout, credentials, or Hermes profile is synchronized. Video analysis and image-generation reference inputs use the same source resolver. Native-versus-auxiliary vision routing remains unchanged.
-
-A screenshot can be saved on the server by a browser or script. Its directory is not what determines whether vision works: the producer's backend and the reader's backend must agree. Browser engine/CDP selection remains a separate concern from terminal selection; a gateway browser path must not be guessed to exist on the SSH target.
-
-With the `browser-use` driver and an SSH-bound session, the Python CLI runs through that session's backend. The target needs its own installed `browser-use` CLI and an explicitly provisioned private CDP endpoint in its shell environment (`BU_CDP_URL` or `BU_CDP_WS`). Hermes does not automatically copy a personal browser profile, forward cloud credentials, install a browser, or reinterpret a gateway-local endpoint on the target. Missing target prerequisites return structured errors without falling back to gateway execution.
-
-The remote workspace defaults to `~/.cache/hermes/browser-use/workspace/<scope>/`. Unless the target already specifies `BH_TMP_DIR`, screenshots are saved below that workspace in a per-daemon `screenshots/` directory. IPC uses a separate short per-daemon directory to avoid Unix socket path limits. Use `print(capture_screenshot())` to expose the captured path; Hermes transfers that exact recent file through the bounded artifact reader and attaches the native image. Named calls reuse their daemon and workspace. The external browser's owner remains responsible for its lifecycle; a failed or timed-out user action is never automatically replayed.
-
-Gateway-generated images and TTS audio keep explicit gateway-local resource identifiers during SSH work. TTS provider configuration and its optional `output_path` remain gateway-local; omit `output_path` for normal platform delivery. An unmapped generated image is not advertised as a remote file that does not exist.
-
-### Workarounds for SSH clipboard access
+### Workarounds for SSH
 
 1. **Upload the image file** — Save the image locally, upload it to the remote server via `scp`, VSCode's file explorer (drag-and-drop), or any file transfer method. Then reference it by path. *(A `/attach <filepath>` command is planned for a future release.)*
 
@@ -223,7 +203,7 @@ When a user attaches an image — from the CLI clipboard, the gateway (Telegram/
 | **Vision-capable** (GPT-4V, Claude with vision, Gemini, Qwen-VL, MiMo-VL, DeepSeek Flash / V4.1-Flash, etc.) | Sent as **real pixels** using the provider's native image content format above. No text summary layer. |
 | **Text-only** (DeepSeek V4 Pro, DeepSeek V3, smaller open-source models, older chat-only endpoints) | Routed through the `vision_analyze` auxiliary tool — an auxiliary vision model describes the image, and the text description is injected into the conversation. |
 
-You don't configure this — Hermes looks up your current model's capability in the provider metadata and picks the right path automatically. The practical effect: you can switch between vision and non-vision models mid-session and image handling "just works" without changing your workflow. Text-only models get coherent context about the image rather than a broken multimodal payload they'd have to reject.
+You don't configure this — Hermes looks up your current model's capability in the provider metadata and picks the right path automatically. For models served through Nous Portal, that metadata is the image-input flag in the Portal's own model list. The practical effect: you can switch between vision and non-vision models mid-session and image handling "just works" without changing your workflow. Text-only models get coherent context about the image rather than a broken multimodal payload they'd have to reject.
 
 To override the automatic choice, set `agent.image_input_mode` in `config.yaml`:
 
@@ -261,3 +241,20 @@ vision:
 
 - **`embed_target_bytes`** — images above the budget (or wider than 1568 px) are downscaled to a JPEG that fits. 256 KB keeps ordinary screenshots cheap; dense phone screenshots of tables can come out unreadable at that size, so raise it (say `1048576`) when the model keeps calling figures "unreadable". Browser screenshots delivered natively use the same budget.
 - **`max_calls_per_image`** — how often the *same* image (region crops of it included; local paths compare by resolved path) may be embedded per session. Once the cap is hit the tool returns `"vision_analyze refused: this image has already been loaded into context N time(s) …"` instead of another embed, so the model answers from what it already sees. Left unset, only delegated `delegate_task` subagents are capped (at 3): they run unattended and cannot be steered mid-loop from the CLI, and a re-load loop there once burned 158 calls on five files. Set a number to cap every session, or `0` for unlimited everywhere.
+
+### Images in follow-up turns: `vision.replay_recent_images`
+
+The session database stores user messages as text, with one `[screenshot]` line per attached image. A turn whose history is rebuilt from the database (every request to the [API server](api-server.md) that continues a session with `X-Hermes-Session-Id`, `hermes chat --resume`, a gateway restart) used to show the model that placeholder, so a follow-up question about a photo sent one message earlier got a guess.
+
+When the model takes images natively (see [Image Routing](#image-routing-vision-capable-vs-text-only-models)), Hermes now sends the most recent images again, in their original message:
+
+```yaml
+vision:
+  replay_recent_images: 3   # default; 0 = never re-send earlier images
+```
+
+- The bytes come from the copy Hermes already keeps for every attached image under `cache/documents/native-inputs/` in the profile. Nothing new is stored, and the database and session messages API stay text only.
+- A re-sent message is byte-identical to the request that first carried the image, so the provider's prompt cache stays valid. Older images leave the window in batches: with the default 3, the newest 3 to 5 images are re-sent, and every third new image drops the oldest batch at once. An earlier message is rewritten at most once per batch, not on every new photo, and an image that left the window does not come back.
+- Replay reaches only images whose kept copy still exists. On the gateway, the kept copy of an image attached in chat is removed once it is older than the media-cache age (24 hours), so a follow-up more than a day later sees `[screenshot]` again. The removal can also happen in the middle of a session, which changes the request once. Images sent to the API server stay with the API request record that carried them and are not removed by that 24-hour cleanup.
+- Images outside the window, images sent as remote URLs (they can expire, which would fail every later turn), and retained files that are missing or changed keep the `[screenshot]` text.
+- With `agent.image_input_mode: text`, or a model without native vision, nothing is re-sent. A value that is not a non-negative integer logs a warning and disables the replay.

@@ -32,10 +32,14 @@ def _isolate_skill_home(monkeypatch, tmp_path):
     from tools import skill_manager_tool
     from tools import skills_tool
 
-    monkeypatch.setattr(skill_manager_tool, "HERMES_HOME", hermes_home)
-    monkeypatch.setattr(skill_manager_tool, "SKILLS_DIR", skills_dir)
-    monkeypatch.setattr(skills_tool, "HERMES_HOME", hermes_home)
-    monkeypatch.setattr(skills_tool, "SKILLS_DIR", skills_dir)
+    for mod, attr, val in (
+        (skill_manager_tool, "HERMES_HOME", hermes_home),
+        (skill_manager_tool, "SKILLS_DIR", skills_dir),
+        (skills_tool, "HERMES_HOME", hermes_home),
+        (skills_tool, "SKILLS_DIR", skills_dir),
+    ):
+        if hasattr(mod, attr):
+            monkeypatch.setattr(mod, attr, val)
 
     return hermes_home, skills_dir
 
@@ -279,20 +283,21 @@ def test_cronjob_system_ssh_backend_writes_local_scheduler_store(monkeypatch, tm
 class _LocalSessionDB:
     def __init__(self):
         self.list_calls = []
+        self.sessions = self
 
-    def list_recent_sessions_bounded(self, *, limit, exclude_sources, timeout_seconds):
-        kwargs = dict(limit=limit, exclude_sources=exclude_sources, timeout_seconds=timeout_seconds)
-        self.list_calls.append(kwargs)
+    def list_recent_sessions(self, query):
+        from types import SimpleNamespace
+        self.list_calls.append(query)
         return [
-            {
-                "id": "local-session-1",
-                "title": "Local session",
-                "source": "feishu",
-                "started_at": 1,
-                "last_active": 2,
-                "message_count": 3,
-                "preview": "local service DB preview",
-            }
+            SimpleNamespace(
+                session_id="local-session-1",
+                title="Local session",
+                source="feishu",
+                started_at=1,
+                last_active=2,
+                message_count=3,
+                preview="local service DB preview",
+            )
         ]
 
 
@@ -309,7 +314,7 @@ def test_session_search_system_ssh_backend_reads_local_session_db(monkeypatch):
     )
     _configure_system_ssh_backend(monkeypatch)
 
-    result = json.loads(session_search_tool.session_search(db=db, limit=1))
+    result = json.loads(session_search_tool.session_search(persistence=db, limit=1))
 
     assert result["success"] is True
     assert result["mode"] == "browse"
@@ -370,7 +375,7 @@ def test_control_plane_tools_ignore_gateway_session_ssh_context(monkeypatch, tmp
             )
         )
         db = _LocalSessionDB()
-        search_result = json.loads(session_search_tool.session_search(db=db, limit=1))
+        search_result = json.loads(session_search_tool.session_search(persistence=db, limit=1))
     finally:
         clear_session_vars(tokens)
         terminal_tool.clear_task_env_overrides(session_key)

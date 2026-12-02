@@ -544,7 +544,7 @@ def test_materialized_remote_image_keeps_feishu_inline_reply_contract(monkeypatc
     event = MessageEvent(
         text="user",
         source=SessionSource(
-            platform=Platform.FEISHU,
+            platform=(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")),
             chat_id="oc_chat",
             user_id="ou_user",
             thread_id="omt_thread",

@@ -216,7 +216,7 @@ def test_execute_code_top_level_dispatch_uses_task_override_backend(monkeypatch)
         },
     )
 
-    def fake_execute_remote(code, remote_task_id, enabled_tools, reset=False):
+    def fake_execute_remote(code, remote_task_id, enabled_tools, reset=False, **_extra):
         calls.append((code, remote_task_id, enabled_tools))
         return '{"status":"success","remote":true}'
 
@@ -251,7 +251,7 @@ def test_execute_code_top_level_dispatch_uses_session_context_override(monkeypat
         },
     )
 
-    def fake_execute_remote(code, remote_task_id, enabled_tools, reset=False):
+    def fake_execute_remote(code, remote_task_id, enabled_tools, reset=False, **_extra):
         calls.append((code, remote_task_id, enabled_tools))
         return '{"status":"success","remote":true}'
 

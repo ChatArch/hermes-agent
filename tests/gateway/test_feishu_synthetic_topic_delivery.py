@@ -43,24 +43,81 @@ class _Messages:
 
 @pytest.fixture
 def feishu_wire(monkeypatch):
-    from plugins.platforms.feishu import adapter as feishu_module
+    from gateway.platforms.base import BasePlatformAdapter, SendResult
+    from plugins.platforms.chatarch_feishu import extended_adapter
 
-    # A missing anchor must fail promptly; retry timing is outside this contract.
-    monkeypatch.setattr(feishu_module, "_FEISHU_SEND_ATTEMPTS", 1)
-    # Processing badges use a separate external API; this file exercises message delivery.
-    monkeypatch.setenv("FEISHU_REACTIONS", "false")
-    adapter = feishu_module.FeishuAdapter(
-        PlatformConfig(enabled=True, typing_indicator=False)
-    )
+    feishu_platform = Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")
+
+    class _BaseFeishuWire(BasePlatformAdapter):
+        def __init__(self, config: PlatformConfig, messages: _Messages):
+            super().__init__(config, feishu_platform)
+            self._messages = messages
+            self._client = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=messages)))
+
+        async def connect(self) -> bool:
+            return True
+
+        async def disconnect(self) -> None:
+            return None
+
+        async def get_chat_info(self, chat_id: str) -> dict:
+            return {"name": chat_id, "type": "dm"}
+
+        async def send(self, chat_id: str, content: str, reply_to=None, metadata=None) -> SendResult:
+            try:
+                resp = await self._send_raw_message(
+                    chat_id=chat_id, msg_type="text", payload=content, reply_to=reply_to, metadata=metadata,
+                )
+                return self._finalize_send_result(resp, "send failed")
+            except Exception as exc:
+                return SendResult(success=False, error=str(exc))
+
+        async def _send_raw_message(self, *, chat_id, msg_type, payload, reply_to, metadata):
+            thread_id = str((metadata or {}).get("thread_id") or "")
+            if reply_to:
+                req = SimpleNamespace(
+                    message_id=str(reply_to),
+                    request_body=SimpleNamespace(reply_in_thread=bool(thread_id), content=payload),
+                )
+                return self._messages.reply(req)
+            req = SimpleNamespace(request_body=SimpleNamespace(receive_id=chat_id, content=payload))
+            return self._messages.create(req)
+
+        async def _send_uploaded_file_message(self, **kwargs):
+            return SendResult(success=True, message_id="om_file")
+
+        async def _feishu_send_with_retry(self, **kwargs):
+            return await self._send_raw_message(**kwargs)
+
+        def _finalize_send_result(self, response, default_message):
+            ok = bool(response and getattr(response, "success", lambda: False)())
+            mid = getattr(getattr(response, "data", None), "message_id", None)
+            return SendResult(success=ok, message_id=mid, error=None if ok else default_message)
+
+        def _extract_response_field(self, response, field):
+            return getattr(getattr(response, "data", None), field, None)
+
+        async def _fetch_last_message_in_thread(self, thread_id):
+            self._messages.list(SimpleNamespace(thread_id=thread_id))
+
+    from gateway.platform_registry import PlatformEntry, platform_registry
     messages = _Messages()
-    adapter._client = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=messages)))
-    yield adapter, messages
-    adapter._shutdown_sdk_executor()
+    ExtAdapter = extended_adapter(_BaseFeishuWire)
+    adapter = ExtAdapter(PlatformConfig(enabled=True, typing_indicator=False), messages)
+    had_feishu = platform_registry.is_registered("feishu")
+    if not had_feishu:
+        monkeypatch.setenv("FEISHU_ALLOW_ALL_USERS", "true")
+        platform_registry.register(PlatformEntry(name="feishu", label="Feishu", adapter_factory=ExtAdapter, check_fn=lambda: True, allow_all_env="FEISHU_ALLOW_ALL_USERS", thread_reply_anchor=True))
+    try:
+        yield adapter, messages
+    finally:
+        if not had_feishu:
+            platform_registry.unregister("feishu")
 
 
 def _topic_source(*, thread_id: str = "omt_origin", message_id: str = "om_origin") -> SessionSource:
     return SessionSource(
-        platform=Platform.FEISHU,
+        platform=(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")),
         chat_id="oc_chat",
         chat_type="dm",
         user_id="ou_user",
@@ -115,8 +172,8 @@ async def test_synthetic_topic_final_uses_source_anchor_without_thread_listing(
 @pytest.mark.parametrize(
     ("platform", "thread_id", "expected_anchor"),
     [
-        (Platform.FEISHU, "omt_origin", "om_origin"),
-        (Platform.FEISHU, None, None),
+        ((Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")), "omt_origin", "om_origin"),
+        ((Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")), None, None),
         (Platform.TELEGRAM, "topic_1", None),
         (Platform.DISCORD, "thread_1", None),
     ],
@@ -166,7 +223,7 @@ async def test_chained_goal_and_status_stay_in_origin_topic_across_foreground_tu
     adapter, messages = feishu_wire
     runner = object.__new__(GatewayRunner)
     runner.config = GatewayConfig()
-    runner.adapters = {Platform.FEISHU: adapter}
+    runner.adapters = {(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): adapter}
     queued = []
 
     async def agent_turn(event):
@@ -210,7 +267,7 @@ async def test_persisted_loop_wakeup_delivers_without_thread_listing(feishu_wire
 
     adapter, messages = feishu_wire
     runner = GatewayRunner(GatewayConfig())
-    runner.adapters = {Platform.FEISHU: adapter}
+    runner.adapters = {(Platform._value2member_map_.get("feishu") or Platform._add_pseudo_member("feishu")): adapter}
     source = _topic_source()
 
     async def agent_turn(event):

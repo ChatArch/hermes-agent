@@ -14,6 +14,8 @@ from tools.file_operations_common import PatchResult, ReadResult, SearchMatch, S
 
 
 class _RecordingFileOps:
+    def hidden_match_counts(self, *_args, **_kwargs):
+        return {}
     def __init__(self):
         self.read_calls = []
         self.read_bytes_calls = []

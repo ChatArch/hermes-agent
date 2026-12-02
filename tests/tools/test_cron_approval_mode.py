@@ -11,7 +11,6 @@ from tools.approval_context import _get_cron_approval_mode
 
 @pytest.fixture(autouse=True)
 def _clear_approval_state():
-    reset_session_vars()
     approval_module._permanent_approved.clear()
     approval_module.clear_session("default")
     approval_module.clear_session("test-session")
@@ -297,24 +296,6 @@ class TestCronModeInteractions:
         result = check_dangerous_command("rm -rf /tmp/stuff", "local")
         assert result["approved"]
 
-    def test_stale_process_cron_flag_does_not_poison_live_gateway_session(self, monkeypatch):
-        """A scheduler-set process env flag must not make later live turns cron."""
-        monkeypatch.setenv("HERMES_CRON_SESSION", "1")
-        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
-
-        from gateway.session_context import set_session_vars, clear_session_vars
-        tokens = set_session_vars(
-            platform="feishu",
-            chat_id="123",
-            session_key="live",
-            cron_session="",
-        )
-        try:
-            assert not approval_module._is_cron_approval_context()
-            assert approval_module._is_gateway_approval_context()
-        finally:
-            clear_session_vars(tokens)
-
 
 class TestCronWithGatewayOrigin:
     """Cron jobs originating from a gateway platform must NOT be treated as gateway.
@@ -323,7 +304,7 @@ class TestCronWithGatewayOrigin:
     delivery routing (so cron output lands back in the origin chat). The
     API-server approvals work (PR #20311) made check_dangerous_command treat
     any contextvar-bound platform as a gateway session. That would route
-    cron-from-telegram/discord/etc. through submit_pending with no listener,
+    cron-from-telegram/discord/etc. through the gateway pending path with no listener,
     hanging the job instead of respecting approvals.cron_mode.
     """
 
@@ -336,7 +317,7 @@ class TestCronWithGatewayOrigin:
         monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
 
         from gateway.session_context import set_session_vars, clear_session_vars
-        tokens = set_session_vars(platform="telegram", chat_id="123", cron_session=True)
+        tokens = set_session_vars(platform="telegram", chat_id="123")
         try:
             from unittest.mock import patch as mock_patch
             with mock_patch("tools.approval_context._get_cron_approval_mode", return_value="deny"):
@@ -358,33 +339,13 @@ class TestCronWithGatewayOrigin:
         monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
 
         from gateway.session_context import set_session_vars, clear_session_vars
-        tokens = set_session_vars(platform="discord", chat_id="456", cron_session=True)
+        tokens = set_session_vars(platform="discord", chat_id="456")
         try:
             from unittest.mock import patch as mock_patch
             with mock_patch("tools.approval_context._get_cron_approval_mode", return_value="approve"):
                 result = check_dangerous_command("rm -rf /tmp/stuff", "local")
                 assert result["approved"]
                 # Should NOT be a gateway-approval response.
-                assert result.get("status") != "approval_required"
-        finally:
-            clear_session_vars(tokens)
-
-    def test_cron_with_telegram_origin_combined_guard_uses_cron_mode(self, monkeypatch):
-        """check_all_command_guards must also honor cron_mode over gateway classification."""
-        monkeypatch.setenv("HERMES_CRON_SESSION", "1")
-        monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
-        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
-        monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
-        monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
-
-        from gateway.session_context import set_session_vars, clear_session_vars
-        tokens = set_session_vars(platform="telegram", chat_id="789", cron_session=True)
-        try:
-            from unittest.mock import patch as mock_patch
-            with mock_patch("tools.approval_context._get_cron_approval_mode", return_value="deny"):
-                result = check_all_command_guards("rm -rf /tmp/stuff", "local")
-                assert not result["approved"]
-                assert "BLOCKED" in result["message"]
                 assert result.get("status") != "approval_required"
         finally:
             clear_session_vars(tokens)
