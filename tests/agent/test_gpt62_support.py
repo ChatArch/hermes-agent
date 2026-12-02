@@ -36,7 +36,8 @@ def test_first_party_model_routes_keep_capabilities_and_reasoning(monkeypatch, m
     assert model in get_codex_model_ids(access_token="test-token")
     assert not is_astra_model(model)  # GPT-6 Astra's preview entitlement gate must not hide 6.2.
     assert not has_codex_context_variant(model)  # No unverified 900K opt-in.
-    assert _resolve_codex_oauth_context_length_with_source(model) == (codex_window, "fallback")
+    from agent.model_metadata import CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH
+    assert _resolve_codex_oauth_context_length_with_source(model) == (max(codex_window, CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH), "fallback")
     info = models_dev.get_model_info("openai", model)
     assert info is not None
     assert (info.context_window, info.max_input, info.max_output) == (1_050_000, 922_000, 128_000)

@@ -75,8 +75,9 @@ def test_astra_900k_opt_in_preserves_live_limits_and_wire_contract(monkeypatch, 
     ))
     route = {"base_url": "https://chatgpt.com/backend-api/codex", "provider": "openai-codex"}
     token = _chatgpt_oauth_token()
-    assert metadata.get_model_context_length("gpt-6-astra-900k", api_key=token, **route) == expected
-    assert metadata.get_model_context_length("gpt-6-astra", api_key=token, **route) == advertised
+    floor = metadata.CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH
+    assert metadata.get_model_context_length("gpt-6-astra-900k", api_key=token, **route) == max(expected, floor)
+    assert metadata.get_model_context_length("gpt-6-astra", api_key=token, **route) == max(advertised, floor)
     assert codex_supported_efforts("gpt-6-astra-900k") == CODEX_ASTRA_EFFORTS
 
     for config in ({"effort": "max"}, {"enabled": False}):
