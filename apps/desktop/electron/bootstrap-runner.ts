@@ -344,7 +344,9 @@ async function resolveInstallScript({
   }
 
   const repository = installRepository(installStamp)
-  const cacheKey = installStamp?.repository ? `${repository.replace('/', '_')}-${installRef.cacheKey}` : installRef.cacheKey
+  const cacheKey = installStamp?.repository
+    ? `${repository.replace('/', '_')}-${installRef.cacheKey}`
+    : installRef.cacheKey
   const cached = cachedScriptPath(hermesHome, cacheKey)
   const resolvedCommit = installRef.pinned ? installRef.ref : null
 
@@ -869,11 +871,13 @@ function verifyExistingInstallOrigin(installStamp, existingCheckout, activeRoot)
   if (!installStamp?.repository || !existingCheckout) {
     return
   }
+
   const origin = execFileSync('git', ['remote', 'get-url', 'origin'], {
     cwd: activeRoot,
     encoding: 'utf8',
     ...hiddenWindowsChildOptions()
   })
+
   assertInstallOrigin(installRepository(installStamp), origin)
 }
 
