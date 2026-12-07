@@ -1897,9 +1897,8 @@ def _cached_codex_catalog_max(access_token: str, base_url: str, slug: str) -> Op
 
 
 def _resolve_codex_oauth_context_length_with_source(model: str, access_token: str = "", base_url: str = "") -> tuple[Optional[int], str]:
-    """``(context_length, source)`` for a Codex OAuth slug. source: "live" (fresh authenticated probe —
-    the only one eligible for persistent writes), "memory" (same-token in-process hit), "fallback"
-    (static table), "policy" (unlisted model), or "" for an empty model."""
+    """Codex ``(context_length, source)``: live=fresh, memory=cached, fallback=static,
+    policy=unlisted, or empty. Only a fresh authenticated live probe permits persistent writes."""
     model_bare = _strip_provider_prefix(model).strip()
     if not model_bare:
         return None, ""

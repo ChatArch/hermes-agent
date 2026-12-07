@@ -46,7 +46,6 @@ from terminal_backends.lifecycle import (
     _call_in_flight, _cleanup_inactive_envs, _create_configured_env,
     _evict_environment_for_task, cleanup_all_environments, drain_teardown_workers, ensure_task_env,
 )
-from gateway.session_context import get_session_env
 from gateway.ssh_switch_env import cached_env, projection_update_active, publish_env, retire_env, run_admitted
 from gateway.ssh_switch_state import assert_snapshot, route_from_context, runtime_config_snapshot
 from tools.terminal_tool_overrides import (
@@ -640,30 +639,13 @@ def _qualify_task_key(key: str) -> str:
 
 
 def _resolve_container_task_id(task_id: Optional[str]) -> str:
-    """Map a tool-call ``task_id`` to the ``_active_environments`` key. Order matters —
-    earlier branches are authoritative where they apply:
-
-    1. Image/``env_type`` overrides (RL/benchmark rollouts) key their own sandbox;
-       CWD-only overrides (ACP workspace tracking) are NOT isolation signals.
-    2. Per-session isolation (docker + ``container_persistent: false``): each
-       session's task_id is its own key (a fresh chat gets a fresh sandbox with only
-       ITS mounts); delegate_task children follow the alias registry to the parent.
-       Routed profiles qualify the key (:func:`_qualify_task_key`, #123989).
-    3. Session key present (WebUI per-session, gateway per-message): persistent
-       Docker is PROFILE-scoped — ``shared:<key>`` opt-in, else ``profile:<name>``
-       (a session naming no profile takes the process home's), with the default
-       profile staying literally ``"default"`` so CLI and
-       default-profile gateway sessions share ONE container; other backends key
-       ``session:<key>`` so switching profiles can't reuse another profile's
-       SSHEnvironment on the wrong host.
-    4. No session key (CLI, cron, kanban workers): ``shared:<key>`` when opted in
-       (else a CLI run of a keyed profile would split from its gateway sessions); a
-       routed multiplexed profile keys its own home; persistent Docker on a
-       named-profile process reuses ``profile:<name>`` (same sandbox as that
-       profile's session-bound work); else ``"default"``.
-
-    A hosted scope overrides all four: its key is the agent's sandbox identity
-    (``terminal_backends.hosted_scope``), whatever task id the call carries.
+    """Resolve execution-cache identity in authoritative order.
+    Hosted scopes always use their sandbox; image/backend overrides isolate task IDs.
+    Per-session Docker follows parent aliases and qualifies routed profiles.
+    Other session backends use qualified session keys, preventing cross-profile SSH reuse.
+    Persistent Docker uses explicit shared keys or profile/workspace keys.
+    Sessionless work keeps routed/named profiles separate, otherwise using "default".
+    A cwd-only registration never creates an isolation boundary.
     """
     from terminal_backends.hosted_scope import current_sandbox_key
     hosted_key = current_sandbox_key()
@@ -744,17 +726,9 @@ def _workspace_container_key(base: str, task_id: Optional[str]) -> str:
 
 
 def resolve_task_overrides(task_id: Optional[str]) -> dict[str, Any]:
-    """Return the env overrides for *task_id*, raw key first then resolved key.
-
-    ``register_task_env_overrides`` writes under the *raw* task/session id.  The
-    resolved environment key may be a hard-isolated raw task id, a backend-safe
-    session key (``session-<slug>-<hash>``), or the historical ``default`` key for
-    non-session CLI work.  Callers that need overrides (terminal command setup,
-    file-tool cwd resolution, code_execution backend selection) must therefore
-    read the raw id FIRST and only fall back to the resolved environment id, or
-    the originating session's override can be silently dropped. This is the
-    single source of that lookup so the terminal, file, and code layers can't
-    drift apart.
+    """Read raw task/session overrides before resolved environment keys.
+    CWD-only registrations must survive when environment keys collapse. Terminal, file
+    and execute_code consumers share this lookup and its managed-SSH route fences.
     """
     from terminal_backends.hosted_scope import hosted_scope
     raw = task_id or "default"
