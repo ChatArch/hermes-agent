@@ -3,7 +3,7 @@ import logging
 from pathlib import Path
 
 from gateway.run import GatewayRunner
-from tools import terminal_tool_lifecycle
+from terminal_backends import lifecycle as terminal_tool_lifecycle
 from chatarch_custom.gateway import commands as custom_commands
 
 

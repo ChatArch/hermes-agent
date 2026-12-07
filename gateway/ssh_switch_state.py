@@ -125,7 +125,7 @@ def routing_snapshot(task_id=None):
 def runtime_config_snapshot(task_id, overrides, base_config):
     """All managed constructors share effective cwd; unrelated backends stay unchanged."""
     from tools.terminal_tool import apply_task_env_overrides, get_session_cwd
-    from tools.terminal_tool_config import coerce_ssh_remote_cwd
+    from terminal_backends.config import coerce_ssh_remote_cwd
     config = apply_task_env_overrides(base_config, overrides)
     snapshot = snapshot_from_overrides(overrides)
     if snapshot is not None:

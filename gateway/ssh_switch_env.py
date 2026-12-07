@@ -74,8 +74,8 @@ def _track_activity(env):
 
 
 def _claim_retired(key, lifetime_seconds):
-    from tools.process_registry import process_registry
-    from tools.environments import base
+    from terminal_backends.process_registry import process_registry
+    from terminal_backends import environment_foreground as base
     # Owner publication and activity admission participate in this claim.
     with process_registry._lock:
         with base._live_foreground_cond:

@@ -237,7 +237,7 @@ def local_source_spelling(src):
 
 def _is_local_terminal_backend(task_id: Optional[str] = None) -> bool:
     """Resolve the same profile/session/task backend used by terminal and file tools."""
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
     if hosted_scope() is not None:
         return False
     from tools.terminal_tool import _get_env_config, apply_task_env_overrides, resolve_task_overrides  # health: allow PLC0415 -- avoids terminal_tool cycle
@@ -266,7 +266,7 @@ def _permitted_host_read_target(p: Path, ctx: ResolveContext) -> Optional[Path]:
     container-visible cache path is first translated back to its host mount). Hosted scope: none —
     the profile's media caches are not the agent's, so every path is read inside its sandbox.
     """
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
     if hosted_scope() is not None:
         return None
     if _is_local_terminal_backend(ctx.task_id):
@@ -276,7 +276,7 @@ def _permitted_host_read_target(p: Path, ctx: ResolveContext) -> Optional[Path]:
             return p
     if not p.is_absolute():
         return None
-    from tools.credential_files import from_agent_visible_cache_path
+    from terminal_backends.credential_files import from_agent_visible_cache_path
     try:
         real = Path(from_agent_visible_cache_path(str(p))).resolve()
     except Exception:
@@ -288,7 +288,7 @@ def _permitted_host_read_target(p: Path, ctx: ResolveContext) -> Optional[Path]:
 
 def _get_active_env(task_id: Optional[str]):
     try:
-        from tools.terminal_tool_lifecycle import get_active_env
+        from terminal_backends.lifecycle import get_active_env
         return get_active_env(task_id or "default")
     except Exception:
         return None
@@ -360,7 +360,7 @@ async def _resolve_container_fallback(
             f"'{p}' is not reachable inside the sandbox and no active sandbox "
             f"session is available to read it",
             src=src, origin="container")
-    from tools.terminal_tool_config import translate_mounted_host_path
+    from terminal_backends.config import translate_mounted_host_path
     translated = translate_mounted_host_path(
         str(p),
         getattr(env, "host_cwd", None) or "",

@@ -69,7 +69,7 @@ def _active_remote_env():
     from agent.prompt_builder import _REMOTE_TERMINAL_BACKENDS, _plugin_backend_is_remote
     from gateway.session_context import get_session_env
     from tools.terminal_tool import _get_env_config, apply_task_env_overrides, resolve_task_overrides
-    from tools.terminal_tool_lifecycle import get_active_env
+    from terminal_backends.lifecycle import get_active_env
     task_id = get_session_env("HERMES_SESSION_ID") or get_session_env("HERMES_SESSION_KEY") or "default"
     config = apply_task_env_overrides(_get_env_config(), resolve_task_overrides(task_id))
     backend = str(config["env_type"]).strip().lower()
@@ -89,7 +89,7 @@ def fetch_remote_media(path: str) -> Optional[str]:
         return None
     from gateway.platforms.base import DOCUMENT_CACHE_DIR, _normalize_media_tag_path, validate_media_delivery_path
     from gateway.platforms.base_log_safety import _log_safe_path
-    from tools.environments.base import FileFetchError
+    from terminal_backends.environment import FileFetchError
 
     remote_home = getattr(env, "_remote_home", None)
     candidate = posixpath.normpath(_normalize_media_tag_path(str(path)) or "")

@@ -242,7 +242,7 @@ def test_cronjob_system_ssh_backend_writes_local_scheduler_store(monkeypatch, tm
     """Cron metadata belongs to the local Hermes service, never the SSH target."""
     from cron import jobs as cron_jobs
     from tools import cronjob_tools
-    from tools.environments import ssh as ssh_env
+    from terminal_backends import ssh as ssh_env
 
     hermes_home = tmp_path / "hermes-home"
     cron_dir = hermes_home / "cron"
@@ -304,7 +304,7 @@ class _LocalSessionDB:
 def test_session_search_system_ssh_backend_reads_local_session_db(monkeypatch):
     """session_search is local service recall, not a remote SSH database query."""
     from tools import session_search_tool
-    from tools.environments import ssh as ssh_env
+    from terminal_backends import ssh as ssh_env
 
     db = _LocalSessionDB()
     monkeypatch.setattr(
@@ -327,7 +327,7 @@ def test_control_plane_tools_ignore_gateway_session_ssh_context(monkeypatch, tmp
     """Gateway session SSH binding must not pull Hermes control-plane tools onto SSH."""
     from gateway.session_context import clear_session_vars, set_session_vars
     from tools import memory_tool, session_search_tool, skill_manager_tool, todo_tool
-    from tools.environments import ssh as ssh_env
+    from terminal_backends import ssh as ssh_env
 
     session_key = "agent:main:feishu:chat:thread"
     terminal_tool = _register_session_ssh_backend(session_key)

@@ -31,7 +31,8 @@ jobs:
   core:
     name: Desktop core E2E (Linux)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Upstream expanded the full suite; retain its 40-minute hang budget.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a  # v7.0.1
         with:

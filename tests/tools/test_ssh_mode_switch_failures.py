@@ -110,7 +110,7 @@ def test_local_selection_overrides_a_global_ssh_default(bound_session, monkeypat
 
 def test_late_creator_cannot_publish_the_old_route(bound_session, monkeypatch):
     from types import SimpleNamespace
-    from tools import terminal_tool_lifecycle
+    from terminal_backends import lifecycle as terminal_tool_lifecycle
 
     assert _call("candidate").get("ok") is True
     cache_key = terminal_tool._resolve_container_task_id(TASK)
@@ -127,7 +127,7 @@ def test_late_creator_cannot_publish_the_old_route(bound_session, monkeypatch):
 
 def test_managed_route_never_returns_an_unstamped_cached_env(bound_session, monkeypatch):
     from types import SimpleNamespace
-    from tools import terminal_tool_lifecycle
+    from terminal_backends import lifecycle as terminal_tool_lifecycle
 
     assert _call("candidate").get("ok") is True
     cache_key = terminal_tool._resolve_container_task_id(TASK)
@@ -143,7 +143,8 @@ def test_managed_route_never_returns_an_unstamped_cached_env(bound_session, monk
 @pytest.mark.parametrize("consumer", ["file", "code"])
 def test_other_creators_cannot_publish_an_old_route(bound_session, monkeypatch, consumer):
     from types import SimpleNamespace
-    from tools import file_tools, code_execution_tool, terminal_tool_backends
+    from tools import file_tools, code_execution_tool
+    from terminal_backends import backends as terminal_tool_backends
 
     assert _call("candidate").get("ok") is True
     key = terminal_tool._resolve_container_task_id(TASK)
@@ -170,8 +171,8 @@ def test_other_creators_cannot_publish_an_old_route(bound_session, monkeypatch, 
 @pytest.mark.parametrize("owner", ["background", "foreground"])
 def test_switch_does_not_cleanup_an_environment_still_owned_by_running_work(bound_session, monkeypatch, owner):
     from types import SimpleNamespace
-    from tools.environments import base
-    from tools.process_registry import process_registry
+    from terminal_backends import environment_foreground as base
+    from terminal_backends.process_registry import process_registry
     from gateway.ssh_switch_state import routing_snapshot
 
     assert _call("prior").get("ok") is True
@@ -200,7 +201,7 @@ def test_switch_does_not_cleanup_an_environment_still_owned_by_running_work(boun
 
 def test_reselecting_ready_backend_keeps_the_live_environment(bound_session, monkeypatch):
     from types import SimpleNamespace
-    from tools import terminal_tool_lifecycle
+    from terminal_backends import lifecycle as terminal_tool_lifecycle
 
     created = []
     def create(*args, **kwargs):
@@ -254,7 +255,8 @@ def test_successful_local_status_fields_agree(bound_session):
 @pytest.mark.parametrize("cwd_case", ["new_backend", "continued_session"])
 def test_all_cold_consumers_agree_on_effective_cwd(bound_session, monkeypatch, first, cwd_case):
     from types import SimpleNamespace
-    from tools import file_tools, code_execution_tool, terminal_tool_lifecycle, terminal_tool_backends
+    from tools import file_tools, code_execution_tool
+    from terminal_backends import lifecycle as terminal_tool_lifecycle, backends as terminal_tool_backends
 
     config = {**terminal_tool._get_env_config(), "cwd": "/global"}
     monkeypatch.setattr(terminal_tool, "_get_env_config", lambda: dict(config))
@@ -290,7 +292,8 @@ def test_all_cold_consumers_agree_on_effective_cwd(bound_session, monkeypatch, f
 @pytest.mark.parametrize("consumer", ["file", "code", "ensure"])
 def test_cwd_change_during_creation_cannot_publish_old_config(bound_session, monkeypatch, consumer):
     from types import SimpleNamespace
-    from tools import file_tools, code_execution_tool, terminal_tool_lifecycle, terminal_tool_backends
+    from tools import file_tools, code_execution_tool
+    from terminal_backends import lifecycle as terminal_tool_lifecycle, backends as terminal_tool_backends
     assert _call("candidate")["ok"] is True
     def create(*args, **kwargs):
         terminal_tool.record_session_cwd(TASK, "/changed-during-creation")

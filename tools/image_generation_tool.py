@@ -301,7 +301,7 @@ def _looks_like_absolute_file_path(value: str) -> bool:
 
 def _active_terminal_env(task_id: str | None):
     try:
-        from tools.terminal_tool_lifecycle import get_active_env
+        from terminal_backends.lifecycle import get_active_env
         return get_active_env(task_id or "default")
     except Exception as exc:
         logger.debug("Could not inspect active terminal environment: %s", exc)
@@ -358,7 +358,7 @@ def _postprocess_image_generate_result(raw: str, task_id: str | None = None) -> 
     if not cache_base:
         return raw
     try:
-        from tools.credential_files import map_cache_path_to_container
+        from terminal_backends.credential_files import map_cache_path_to_container
         agent_path = map_cache_path_to_container(image, container_base=cache_base)
     except Exception as exc:
         logger.debug("Could not translate image cache path for backend: %s", exc)
@@ -595,7 +595,7 @@ def _build_no_backend_setup_message() -> str:
 
 def _get_plugin_provider(name: str, *, force: bool = False):
     """Discover plugins (local import: importing this module must not trigger discovery) and return the named provider."""
-    from agent.image_gen_registry import get_provider
+    from agent.image_gen_registry import get_provider  # ty: ignore[missing-module-member]  # dynamically exported by ProviderRegistry.export(globals())
     from hermes_cli.plugins import _ensure_plugins_discovered
     if force:
         _ensure_plugins_discovered(force=True)
@@ -624,7 +624,7 @@ def check_image_generation_requirements() -> bool:
 # --- Registry ---
 from tools.registry import registry, tool_error
 
-IMAGE_GENERATE_SCHEMA = {
+IMAGE_GENERATE_SCHEMA: dict[str, Any] = {
     "name": "image_generate",
     # Placeholder: description AND params are rebuilt at get_tool_definitions() time by
     # _build_dynamic_image_schema() from the active backend's capabilities. Edit-only args
@@ -901,7 +901,7 @@ def _fall_back_to_fal(raw: str, prompt: str, aspect_ratio: str, sources: dict[st
 
 # --- Dynamic schema — reflect the active backend's image-to-image capability ---
 # Advertising edit capability up front saves a wasted turn. Memoized by config.yaml mtime in
-# model_tools.get_tool_definitions(), so it rebuilds on switch.
+# tools.schemas.get_tool_definitions(), so it rebuilds on switch.
 _NO_CAPABILITIES = {"modalities": ["text"], "max_reference_images": 0, "supports_upscale": False}
 
 

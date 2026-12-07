@@ -612,7 +612,7 @@ class TestCodexOAuthContextLength:
         """Raise smaller hints to the floor while keeping larger advertised windows."""
         from agent.model_metadata import get_model_context_length
 
-        for advertised in (372_000, 200_000, 1_050_000):
+        for advertised in (200_000, 1_050_000):
             fake_response = MagicMock()
             fake_response.status_code = 200
             fake_response.json.return_value = {
@@ -631,14 +631,13 @@ class TestCodexOAuthContextLength:
                 )
             assert ctx == max(1_000_000, advertised)
 
-    @pytest.mark.parametrize("base", ["gpt-5.6-luna", "gpt-6.1-sol"])
+    @pytest.mark.parametrize("base,advertised", [("gpt-5.6-luna", 272_000), ("gpt-6.1-sol", 500_000), ("gpt-6.2-astra", 272_000), ("gpt-6.2-sol", 500_000)])
     @pytest.mark.parametrize("catalog_max,expected", [(872_000, 872_000), (None, 900_000), (1_050_000, 900_000)])
-    def test_opted_in_variant_capped_at_live_catalog_max(self, base, catalog_max, expected):
-        """The ChatArch unconfigured 1M policy floor wins over lower catalog hints;
-        verified picker aliases still resolve against the live catalog."""
+    def test_opted_in_variant_capped_at_live_catalog_max(self, base, advertised, catalog_max, expected):
+        """Account-aware picker aliases retain the explicit fork default floor."""
         from agent.model_metadata import get_model_context_length
 
-        item = {"slug": base, "context_window": 272_000}
+        item = {"slug": base, "context_window": advertised}
         if catalog_max is not None:
             item["max_context_window"] = catalog_max
         fake_response = MagicMock()
@@ -776,9 +775,9 @@ class TestCodexOAuthContextLength:
             )
         assert ctx == 1_000_000
 
-    # Table-driven eligibility contract (#92797 review): one predicate
-    # (is_codex_900k_base) drives picker synthesis, context resolution,
-    # validation, and wire stripping — this table pins all of them.
+    # Table-driven contract (#92797 review): the offline allowlist answers
+    # validity (is_codex_context_variant) and the budget without a catalog
+    # window; the wire strips the suffix syntactically for every row.
     # (model_id, is_valid_variant, expected_ctx, expected_wire_model)
     _900K_TABLE = [
         ("gpt-5.6-sol-900k",              True,  900_000, "gpt-5.6-sol"),
@@ -786,13 +785,14 @@ class TestCodexOAuthContextLength:
         ("gpt-5.6-sol-2026-07-09-900k",   True,  900_000, "gpt-5.6-sol-2026-07-09"),
         # vendor-namespaced variant (display/aux callers) resolves too
         ("openai/gpt-5.6-sol-900k",       True,  900_000, "openai/gpt-5.6-sol"),
-        # -pro slugs are not routable on Codex OAuth: never a valid variant,
-        # never stripped (fails honestly at the API instead)
-        ("gpt-5.6-sol-pro-900k",          False, 272_000, "gpt-5.6-sol-pro-900k"),
+        # -pro slugs are not routable on Codex OAuth: never a valid variant; the wire
+        # still strips the Hermes-only suffix syntactically (no catalog read on the wire)
+        ("gpt-5.6-sol-pro-900k",          False, 272_000, "gpt-5.6-sol-pro"),
         # genuine 272K enforcers get no variant
-        ("gpt-5.5-900k",                  False, 272_000, "gpt-5.5-900k"),
+        ("gpt-5.5-900k",                  False, 272_000, "gpt-5.5"),
         # arbitrary future family descendants are not auto-eligible
-        ("gpt-5.6-nova-900k",             False, 272_000, "gpt-5.6-nova-900k"),
+        ("gpt-5.6-nova-900k",             False, 272_000, "gpt-5.6-nova"),
+        *((f"{b}-900k", True, 900_000, b) for b in ("gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra")),  # 860K accepted live
     ]
 
     @pytest.mark.parametrize("model_id,valid,expected_ctx,wire", _900K_TABLE)

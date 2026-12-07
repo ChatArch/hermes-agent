@@ -132,7 +132,7 @@
         "gateway/run_notifications.py",
         "gateway/run_turn.py",
         "tools/image_source.py",
-        "tools/environments/ssh.py"
+        "terminal_backends/ssh.py"
       ],
       "tests": [
         "tests/gateway/test_remote_media_materializer.py",

@@ -34,8 +34,8 @@ class HeldEnvironment:
 
 @pytest.fixture
 def isolated_lifetime(monkeypatch):
-    from tools.environments import base
-    from tools.process_registry import process_registry
+    from terminal_backends import environment_foreground as base
+    from terminal_backends.process_registry import process_registry
     monkeypatch.setattr(lifetime, "_retired", {})
     monkeypatch.setattr(lifetime, "_busy", {})
     monkeypatch.setattr(process_registry, "_running", {})
@@ -89,7 +89,7 @@ def test_an_active_lease_cannot_be_reaped(isolated_lifetime):
 
 
 def test_owner_handoff_stays_leased_until_registry_publish(isolated_lifetime):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     env = HeldEnvironment()
     env.cleanup_release.set()
     def publish_owner():
@@ -112,7 +112,7 @@ def test_owner_handoff_stays_leased_until_registry_publish(isolated_lifetime):
 def test_legacy_backend_without_lifetime_metadata_still_executes(isolated_lifetime):
     """A protocol-constrained legacy backend has no fabricated private state."""
     from unittest.mock import MagicMock
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
     env = MagicMock(spec=LocalEnvironment)
     assert not hasattr(env, "_hermes_ssh_lifetime")
     env.execute.return_value = {"output": "original-output", "returncode": 7}
@@ -126,7 +126,7 @@ def test_legacy_backend_without_lifetime_metadata_still_executes(isolated_lifeti
 @pytest.mark.parametrize("state", ["reaping", "closed", "quarantined", "unknown"])
 def test_explicit_nonadmissible_lifetime_still_blocks_dynamic_backend(isolated_lifetime, state):
     from unittest.mock import MagicMock
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
     env = MagicMock(spec=LocalEnvironment)
     env._hermes_ssh_lifetime = state
     with pytest.raises(SshStateUnavailable, match="reap|closed"):
@@ -136,7 +136,8 @@ def test_explicit_nonadmissible_lifetime_still_blocks_dynamic_backend(isolated_l
 
 
 def test_idle_cache_cleanup_obeys_the_same_activity_lease(isolated_lifetime, monkeypatch):
-    from tools import terminal_tool, terminal_tool_lifecycle
+    from tools import terminal_tool
+    from terminal_backends import lifecycle as terminal_tool_lifecycle
     env = HeldEnvironment()
     env._hermes_ssh_snapshot = ("managed",)
     env.cleanup_release.set()
