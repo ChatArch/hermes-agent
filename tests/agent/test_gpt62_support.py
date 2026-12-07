@@ -37,10 +37,12 @@ def test_first_party_model_routes_keep_capabilities_and_reasoning(monkeypatch, m
     assert not is_astra_model(model)  # GPT-6 Astra's preview entitlement gate must not hide 6.2.
     assert has_codex_context_variant(model)  # Upstream verified the optional alias.
     from agent.model_metadata import CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH
-    assert _resolve_codex_oauth_context_length_with_source(model) == (max(codex_window, CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH), "fallback")
-    assert _resolve_codex_oauth_context_length_with_source(f"{model}-900k") == (CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH, "fallback")
-    from agent.model_metadata import _CODEX_900K_ELIGIBLE_BASES
-    assert all(_resolve_codex_oauth_context_length_with_source(f"{b}-900k")[0] == CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH for b in _CODEX_900K_ELIGIBLE_BASES)
+    assert _resolve_codex_oauth_context_length_with_source(model) == (codex_window, "fallback")
+    assert _resolve_codex_oauth_context_length_with_source(f"{model}-900k") == (900_000, "fallback")
+    from agent.model_metadata import _CODEX_900K_ELIGIBLE_BASES, get_model_context_length
+    assert all(_resolve_codex_oauth_context_length_with_source(f"{b}-900k")[0] == 900_000 for b in _CODEX_900K_ELIGIBLE_BASES)
+    assert get_model_context_length(model, provider="openai-codex") == max(codex_window, CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH)
+    assert get_model_context_length(f"{model}-900k", provider="openai-codex") == CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH
     info = models_dev.get_model_info("openai", model)
     assert info is not None
     assert (info.context_window, info.max_input, info.max_output) == (1_050_000, 922_000, 128_000)

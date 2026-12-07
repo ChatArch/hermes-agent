@@ -1898,15 +1898,15 @@ def _cached_codex_catalog_max(access_token: str, base_url: str, slug: str) -> Op
 
 def _resolve_codex_oauth_context_length_with_source(model: str, access_token: str = "", base_url: str = "") -> tuple[Optional[int], str]:
     """Codex ``(context_length, source)``: live=fresh, memory=cached, fallback=static,
-    policy=unlisted, or empty. Only a fresh authenticated live probe permits persistent writes."""
+    or empty when unknown. Only a fresh authenticated live probe permits persistent writes."""
     model_bare = _strip_provider_prefix(model).strip()
     if not model_bare:
         return None, ""
     def _apply_verified_bump(ctx: int, source: str, catalog_max: Optional[int] = None) -> tuple[int, str]:
-        """Apply upstream verified alias resolution, then the explicit ChatArch default floor."""
+        """Resolve the account alias window without applying route policy."""
         opted_in = _bare_codex_slug(model_bare).endswith(CODEX_CONTEXT_VARIANT_SUFFIX)
         bumped = codex_extended_window(lookup_bare, ctx, catalog_max) if opted_in else None
-        return max(bumped or ctx, CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH), source
+        return (bumped or ctx), source
     # Catalog lookup uses the base slug; picker-only suffixes never reach the provider.
     lookup_bare = _bare_codex_slug(model_bare).removesuffix(CODEX_CONTEXT_VARIANT_SUFFIX)
     catalog_max = None
@@ -1918,7 +1918,7 @@ def _resolve_codex_oauth_context_length_with_source(model: str, access_token: st
         if slug is not None:
             return _apply_verified_bump(live[slug], "live" if fresh_probe else "memory", catalog_max)
     hit = _longest_key_match(_CODEX_OAUTH_CONTEXT_FALLBACK, lookup_bare.lower())
-    return _apply_verified_bump(hit[1], "fallback", catalog_max) if hit else (CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH, "policy")
+    return _apply_verified_bump(hit[1], "fallback", catalog_max) if hit else (None, "")
 
 
 def _resolve_nous_context_length(model: str, base_url: str = "", api_key: str = "") -> tuple[Optional[int], str]:
@@ -2053,13 +2053,11 @@ def _catalog_or_fallback(model: str, base_url: str) -> int:
 
 
 def _resolve_custom_codex_route_context_length(model: str, base_url: str, api_key: str, provider: str) -> int:
-    """Step 2 for a custom ``api_mode: codex_responses`` route — a Codex proxy on a generic URL.
-    The Codex OAuth table (with the opted-in ``-900k`` bump) answers first: the proxy's own /models
-    and the direct-API catalog both advertise the 1.05M direct window that Codex does not honour.
-    The proxy's context_window is never trusted; only an opted-in ``-900k`` variant asks the route's own
-    catalog (with the route's own key), and only for its max_context_window cap. Slugs the table does
-    not know take the ordinary endpoint probes."""
+    """Use Codex protocol windows before probing a generic codex_responses proxy.
+    Only explicit aliases consult the route's own max-context cap; unknown slugs use
+    ordinary probes. Apply the default floor before an explicit route/account cap."""
     ctx, _source = _resolve_codex_oauth_context_length_with_source(model)
+    ctx = max(ctx, CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH) if ctx else ctx
     if ctx and api_key and is_codex_context_variant(model):
         # The -900k bump is an account-level assumption; a gateway whose own catalog publishes a
         # Codex-shaped max_context_window caps it, as the native provider's live catalog does.
@@ -2071,7 +2069,7 @@ def _resolve_custom_codex_route_context_length(model: str, base_url: str, api_ke
     if ctx:
         logger.info("Using Codex OAuth context length %s for model %r (codex_responses route at %s)", f"{ctx:,}", model, base_url)
         return ctx
-    return _resolve_custom_endpoint_context_length(model, base_url, api_key, provider)
+    return max(_resolve_custom_endpoint_context_length(model, base_url, api_key, provider), CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH)
 
 
 @model_metadata_http.offline_skip()  # resolving the aggregator's runtime reads (and may refresh) credentials
@@ -2142,9 +2140,11 @@ def _resolve_provider_aware_context_length(model: str, base_url: str, api_key: s
     }.get(effective_provider)
     if sourced is not None:
         ctx, source, persist_on = sourced()
+        if ctx and base_url and source == persist_on:
+            save_context_length(model, base_url, ctx)  # persist observations, never the policy floor
+        if effective_provider == "openai-codex":
+            return max(ctx or CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH, CODEX_OAUTH_DEFAULT_CONTEXT_LENGTH)
         if ctx:
-            if base_url and source == persist_on:
-                save_context_length(model, base_url, ctx)
             return ctx
     if effective_provider in {"gmi", "commandcode", "commandcode-anthropic"} and base_url:
         # GMI and CommandCode expose authoritative context_length via /models (e.g. muse-spark 1M) but are

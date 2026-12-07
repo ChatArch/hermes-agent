@@ -871,9 +871,9 @@ function verifyExistingInstallOrigin(installStamp, existingCheckout, activeRoot)
     return
   }
   const origin = execFileSync('git', ['remote', 'get-url', 'origin'], {
+    ...hiddenWindowsChildOptions(),
     cwd: activeRoot,
-    encoding: 'utf8',
-    ...hiddenWindowsChildOptions()
+    encoding: 'utf8'
   })
   assertInstallOrigin(installRepository(installStamp), origin)
 }

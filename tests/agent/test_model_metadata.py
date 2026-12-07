@@ -545,7 +545,7 @@ class TestCodexOAuthContextLength:
     def test_live_codex_context_replaces_stale_cache_in_both_directions(
         self, tmp_path, monkeypatch, stale_context, live_context
     ):
-        """Refresh persisted metadata with the policy-applied live value in either direction."""
+        """Persist observed live metadata in either direction; keep the route policy independent."""
         from agent import model_metadata as mm
 
         cache_file = tmp_path / "context_length_cache.yaml"
@@ -581,7 +581,7 @@ class TestCodexOAuthContextLength:
         remaining = _yaml.safe_load(cache_file.read_text(encoding="utf-8")).get(
             "context_lengths", {}
         )
-        assert remaining.get(stale_key) == max(1_000_000, live_context)
+        assert remaining.get(stale_key) == live_context  # observed capacity, not the route default
         assert remaining.get(other_key) == 128_000
 
 

@@ -358,7 +358,8 @@ jobs:
         uses: ./.github/actions/check-clean-worktree
 
   os-tests-win-arm64:
-    # One 16-core job (16 workers). Each of the two slices it replaced spent ~170 s
+    # Hosted fork: two workers; the upstream 16-core sizing history below is not this runner.
+    # Each of the two upstream slices this job replaced spent ~170 s
     # of its ~330 s on checkout, native build deps and setup-pm, and GitHub bills
     # every job's minutes rounded up: one job pays that setup, one runner queue and
     # one rounding instead of two. Not 32 cores: the step is CPU-bound (32 workers on
@@ -436,7 +437,7 @@ jobs:
             -m "platforms and not integration" \
             -v --tb=short
         env:
-          HERMES_TEST_WORKERS: '16'
+          HERMES_TEST_WORKERS: '2'
           OPENROUTER_API_KEY: ''
           OPENAI_API_KEY: ''
           NOUS_API_KEY: ''
