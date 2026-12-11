@@ -27,9 +27,10 @@ from dataclasses import dataclass, field
 from functools import partial
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, Iterable, List, Literal, Optional, Tuple, overload
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Literal, Optional, Tuple, overload
 from urllib.parse import urlparse
 
+from agent import credential_pool_selection as _pool_selection
 from agent.auxiliary_unavailable import no_provider_message_for_profile
 from hermes_constants import OPENROUTER_BASE_URL, display_hermes_home, hermes_home_key, mkdir_under_hermes_home, secure_parent_dir
 from agent.credential_persistence import sanitize_borrowed_credential_payload
@@ -258,9 +259,6 @@ from hermes_cli.config import (
 from hermes_cli.auth_plugin_providers import (
     canonical_registry_rows as _canonical_registry_rows, get_plugin_oauth_auth_status, pool_is_per_profile,
     registry_lookup as _registry_lookup, sync_plugin_provider_registry)
-
-if TYPE_CHECKING:
-    from agent.credential_pool_selection import TokenBases
 
 PROVIDER_REGISTRY.sync_before_first_read()  # not at import: listing providers reads config
 
@@ -971,15 +969,14 @@ def _credential_token_pair(row: Any) -> tuple[Any, Any]:
     return row.get("access_token"), row.get("refresh_token")
 
 
-def _token_pairs_by_id(rows: Iterable[Any]) -> TokenBases:
+def _token_pairs_by_id(rows: Iterable[Any]) -> _pool_selection.TokenBases:
     """Token-generation base per row id, INCLUDING ``(None, None)`` for token-less rows.
 
     A blank base is a known generation ("no pair when we last looked"), so a peer that
     later lands a pair on that row is kept by ``_merge_pool_row_generation`` on every
     flush alike; dropping blank bases would make the first and later flushes disagree."""
-    from agent.credential_pool_selection import TokenBases
     by_id = _entry_ids(rows)
-    return TokenBases({row_id: _credential_token_pair(row) for row_id, row in by_id.items()}, {
+    return _pool_selection.TokenBases({row_id: _credential_token_pair(row) for row_id, row in by_id.items()}, {
         row_id: fp for row_id, row in by_id.items() if (fp := row.get("secret_fingerprint"))})
 
 
