@@ -16,13 +16,9 @@ import threading
 import time
 from contextlib import contextmanager
 from typing import Any, Dict, Optional
-from terminal_backends.backends import (
-    _container_config_from_config,
-    _create_environment,
-    _local_config_from_config,
-    _ssh_config_from_config,
-)
-from terminal_backends.config import _is_container_backend, _quiet
+from terminal_backends import backends as _backends
+from terminal_backends import config as _backend_config
+from terminal_backends.config import _quiet
 from terminal_backends.environment_foreground import kill_live_foreground_processes
 from terminal_backends.teardown_scope import owner_scope, wait_for_finalizers
 
@@ -36,13 +32,13 @@ def _create_configured_env(
 ):
     """``_create_environment`` with the ssh/local/container kwargs shaped from *config*
     (shared by the terminal tool, the file tools and the lazy :func:`ensure_task_env` bring-up)."""
-    return _create_environment(
+    return _backends._create_environment(
         env_type=env_type, image=image, cwd=cwd, timeout=timeout,
-        ssh_config=_ssh_config_from_config(config) if env_type == "ssh" else None,
+        ssh_config=_backends._ssh_config_from_config(config) if env_type == "ssh" else None,
         container_config=(
-            _container_config_from_config(config) if _is_container_backend(env_type) else None
+            _backends._container_config_from_config(config) if _backend_config._is_container_backend(env_type) else None
         ),
-        local_config=_local_config_from_config(config) if env_type == "local" else None,
+        local_config=_backends._local_config_from_config(config) if env_type == "local" else None,
         task_id=task_id, host_cwd=host_cwd,
     )
 
