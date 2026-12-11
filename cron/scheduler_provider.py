@@ -12,7 +12,14 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, Required, TypedDict
+
+class _ClaimFireOptions(TypedDict, total=False):
+    return_job: Required[Literal[True]]
+    force: bool
+    manual: bool
+    occurrence: str
+
 
 logger = logging.getLogger(__name__)
 
@@ -224,9 +231,15 @@ class CronScheduler(ABC):
             return None
 
         execution = create_execution(job_id, source=self.name)
+        claim_kwargs: _ClaimFireOptions = {"return_job": True}
+        if force:
+            claim_kwargs["force"] = True
+        if manual:
+            claim_kwargs["manual"] = True
+        if occurrence:
+            claim_kwargs["occurrence"] = occurrence
         try:
-            claimed_job = claim_job_for_fire(
-                job_id, return_job=True, force=force, manual=manual, occurrence=occurrence or None)
+            claimed_job = claim_job_for_fire(job_id, **claim_kwargs)
             if isinstance(claimed_job, dict):
                 set_execution_occurrence(execution["id"], claimed_job.get("_scheduled_instant"))
         except BaseException as exc:

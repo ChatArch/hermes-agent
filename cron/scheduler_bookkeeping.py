@@ -2,7 +2,14 @@
 
 import os
 import threading
-from typing import Optional
+from typing import Optional, TypedDict
+
+class FailedRunMarkOptions(TypedDict, total=False):
+    """Optional failure bookkeeping fields; omitted values retain the store's defaults."""
+    expected_fire_owner: str
+    delivery_error: Optional[str]
+    ladder_rung: bool
+
 
 EMPTY_RESPONSE_ERROR = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
 

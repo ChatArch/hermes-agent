@@ -43,6 +43,7 @@ from cron.worker_bootstrap import WORKER_MARKER, finish_worker_boot
 from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_cli.observability.shared_metrics_gateway import note_cron_execution, note_cron_skipped
 from cron.env_settings import cron_env_setting
+from cron.scheduler_bookkeeping import FailedRunMarkOptions
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import (
     load_config, load_config_readonly)
@@ -2697,15 +2698,13 @@ def run_one_job(
                         delivery_error, delivery_outcome = _deliver_crash_failure(
                             job, error, adapters=adapters, loop=loop)
                 from cron.unreachable_retry import is_retry_run
-                mark_job_run(
-                    job["id"],
-                    False,
-                    error,
-                    delivery_error=delivery_error,
-                    expected_fire_owner=owner or None,
+                mark_kwargs: FailedRunMarkOptions = {"delivery_error": delivery_error}
+                if owner:
+                    mark_kwargs["expected_fire_owner"] = owner
+                if is_retry_run(job):
                     # A ladder re-run's occurrence already counted toward repeat.
-                    ladder_rung=is_retry_run(job),
-                )
+                    mark_kwargs["ladder_rung"] = True
+                mark_job_run(job["id"], False, error, **mark_kwargs)
             finally:
                 finish_execution(
                     execution_id, success=False, error=error,
@@ -3305,11 +3304,16 @@ def _run_one_job_body(
                 not _consume_interrupted_flag(job["id"], execution_token)
                 and not self_removal_delivery_allowed(job["id"])  # no record left to mark
             ):
+                mark_kwargs: FailedRunMarkOptions = {}
+                if fire_owner is not None:
+                    mark_kwargs["expected_fire_owner"] = fire_owner
+                if contained:
+                    mark_kwargs["delivery_error"] = delivery_error
                 from cron.unreachable_retry import is_retry_run
-                # A crashed ladder re-run: its occurrence already counted toward repeat.
-                mark_job_run(
-                    job["id"], False, _err_text, expected_fire_owner=fire_owner,
-                    delivery_error=delivery_error if contained else None, ladder_rung=is_retry_run(job))
+                if is_retry_run(job):
+                    # A crashed ladder re-run: its occurrence already counted toward repeat.
+                    mark_kwargs["ladder_rung"] = True
+                mark_job_run(job["id"], False, _err_text, **mark_kwargs)
         except Exception as record_err:
             # Never let bookkeeping mask the original interruption.
             logger.error("Failed to record interrupted run for job %s: %s", job["id"], record_err)
