@@ -8,8 +8,13 @@ Bodies are rebound onto server.py's globals (method_ctx.bind_module) and referen
 """
 
 import logging
+from typing import TYPE_CHECKING, Callable
 
 from .method_ctx import HandlerRegistry, bind_module
+
+if TYPE_CHECKING:
+    # register() rebinds handler bodies onto server.py's globals at runtime.
+    _ok: Callable[[object, dict], dict]
 
 logger = logging.getLogger(__name__)
 _registry = HandlerRegistry()
@@ -206,7 +211,21 @@ def _(rid, params: dict) -> dict:
     from hermes_cli.observability.shared_metrics_desktop import record_desktop_long_frames
 
     recorded = record_desktop_long_frames(
-        day=params.get("day"), frames=params.get("frames"), visible_ms=params.get("visible_ms"))
+        day=params.get("day"), frames=params.get("frames"), visible_ms=params.get("visible_ms"),
+        desktop_os=params.get("desktop_os"))
+    return _ok(rid, {"recorded": recorded})
+
+
+@method("shared_metrics.desktop_connections")
+@_profile_scoped
+def _(rid, params: dict) -> dict:
+    """One finished Desktop day of saved machine connections (counts by type) and connect outcomes;
+    ``{recorded}`` as for ``desktop_daily``."""
+    from hermes_cli.observability.shared_metrics_desktop import record_desktop_connections
+
+    recorded = record_desktop_connections(
+        day=params.get("day"), inventory=params.get("inventory"), used_kinds=params.get("used_kinds"),
+        used_count=params.get("used_count"), switches=params.get("switches"))
     return _ok(rid, {"recorded": recorded})
 # ---- end v5 desktop ----
 

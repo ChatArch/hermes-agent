@@ -2,6 +2,7 @@ import { useStore } from '@nanostores/react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 
+import { navigateWithFeedback } from '@/app/stable-navigate'
 import { capabilityScoped } from '@/api/client'
 import { Button } from '@/components/ui/button'
 import type { HermesGateway, ProfileScope } from '@/hermes'
@@ -24,6 +25,7 @@ import { invalidateConnectors } from './data/keys'
 import { useRenameAccount, type WriteOutcome } from './data/mutations'
 import { seedLocalServers, startConnectorPersistence, storeLocalServers } from './data/persist'
 import { prefetchConnectorTools, usePrefetchConnectedTools } from './data/prefetch'
+import { startProviderAppSignIn, useProviderApps } from './data/provider-apps'
 import { useHostedConnectors, usePluginServers } from './data/queries'
 import { asConnectorError } from './data/rpc'
 import {
@@ -39,6 +41,7 @@ import { HostedConnectorDialog, type PendingRename } from './hosted-dialog'
 import { HostedNotice } from './hosted-notice'
 import { LocalConnectorDialog } from './local-dialog'
 import { RemoveServerConfirm } from './local-slots'
+import { useConnectionsCopy } from './redesign/connections-copy'
 import { ConnectionsView } from './redesign/connections-view'
 import { openToolsList, resetOpenedTools } from './tools-summary'
 import type { AccountRow, ConnectorCardModel, ConnectorsFilter } from './types'
@@ -70,9 +73,13 @@ export function ConnectorsTab({
   const { t } = useI18n()
   const navigate = useNavigate()
   const copy = t.connectorsPage
+  const connectionsCopy = useConnectionsCopy()
   const agentCopy = useAgentCapabilityCopy()
 
+  const redesigned = redesignLayout && !agentLayout
   const hosted = useHostedConnectors(profile)
+  // Model providers (ChatGPT) list as apps on the redesigned Connections page only.
+  const providerApps = useProviderApps(profile, redesigned)
   const pluginServers = usePluginServers(profile)
   const mcp = useMcpServers({ gateway, pluginServers, profile })
   const abandoned = useStore($abandonedConnects)
@@ -119,13 +126,15 @@ export function ConnectorsTab({
   }, [local, mcp.configLoading, profile])
 
   const cards = useMemo(
-    () =>
-      deriveCards({
+    () => [
+      ...deriveCards({
         hosted: forgetAbandoned(hosted.rows, new Set(abandoned)),
         local: servers,
         titles: hosted.titles
       }),
-    [abandoned, hosted.rows, hosted.titles, servers]
+      ...providerApps.cards.map(card => ({ ...card, description: connectionsCopy.provider.descriptions[card.slug] }))
+    ],
+    [abandoned, connectionsCopy.provider.descriptions, hosted.rows, hosted.titles, providerApps.cards, servers]
   )
 
   useEffect(startConnectorPersistence, [])
@@ -144,6 +153,17 @@ export function ConnectorsTab({
   useOpenFromRoute(cards, profile, setOpenKey, setPendingRename)
 
   const runVerb = (card: ConnectorCardModel) => {
+    if (card.provider !== undefined) {
+      // Until the page's agent resolves, the drawer opens without acting: a sign-in needs its real owner.
+      if (card.verb === 'connect' && agentControls) {
+        startProviderAppSignIn(card, providerApps.owner)
+      } else {
+        setOpenKey(cardKey(card))
+      }
+
+      return
+    }
+
     if (!agentControls && card.verb === 'turnBackOn') {
       setOpenKey(cardKey(card))
 
@@ -176,8 +196,6 @@ export function ConnectorsTab({
         }
       }
     : undefined
-
-  const redesigned = redesignLayout && !agentLayout
 
   // The app-level disconnect speaks for every active account the summary names, one after another.
   const disconnectApp = async (card: ConnectorCardModel): Promise<WriteOutcome> => {
@@ -219,7 +237,7 @@ export function ConnectorsTab({
       }
 
       const targetPath = pathname === '/connections' ? '/capabilities' : pathname
-      navigate({ pathname: targetPath, search: `?${params.toString()}` })
+      navigateWithFeedback(navigate, { pathname: targetPath, search: `?${params.toString()}` })
     },
     [navigate, pathname, profile, search]
   )
@@ -286,6 +304,7 @@ export function ConnectorsTab({
           onRenameAccount={renamer.rename}
           onRenameOpened={renameOpened}
           onRetryHosted={hosted.refetch}
+          onRetrySignIn={retry}
           onStopWaiting={card => {
             void hostedActions.runHostedVerb({ ...card, verb: 'stopWaiting' })
           }}
@@ -295,6 +314,7 @@ export function ConnectorsTab({
           openCard={openCard}
           pendingRename={pendingRename}
           profile={profile}
+          providerApps={providerApps}
           togglePendingKey={switcher.pending}
         />
       ) : (

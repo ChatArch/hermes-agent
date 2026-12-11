@@ -25,6 +25,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, Optional
@@ -418,7 +419,7 @@ def tool_placement() -> str:
     return placement.TERMINAL
 
 
-def _should_auto_start(env: dict[str, str]) -> bool:
+def _should_auto_start(env: Mapping[str, str]) -> bool:
     if not is_supported_host() or env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"):
         return False
     if missing_binaries():

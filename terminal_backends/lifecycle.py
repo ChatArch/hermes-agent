@@ -18,10 +18,11 @@ from contextlib import contextmanager
 from typing import Any, Dict, Optional
 from terminal_backends.backends import (
     _container_config_from_config,
+    _create_environment,
     _local_config_from_config,
     _ssh_config_from_config,
 )
-from terminal_backends.config import _quiet
+from terminal_backends.config import _is_container_backend, _quiet
 from terminal_backends.environment_foreground import kill_live_foreground_processes
 from terminal_backends.teardown_scope import owner_scope, wait_for_finalizers
 
@@ -35,8 +36,6 @@ def _create_configured_env(
 ):
     """``_create_environment`` with the ssh/local/container kwargs shaped from *config*
     (shared by the terminal tool, the file tools and the lazy :func:`ensure_task_env` bring-up)."""
-    from terminal_backends.backends import _create_environment
-    from terminal_backends.config import _is_container_backend
     return _create_environment(
         env_type=env_type, image=image, cwd=cwd, timeout=timeout,
         ssh_config=_ssh_config_from_config(config) if env_type == "ssh" else None,
@@ -231,14 +230,17 @@ def _is_workspace_key(key: str) -> bool:
 
 
 def get_active_env(task_id: str):
-    """Return the active BaseEnvironment for *task_id*, or None."""
+    """Return the active BaseEnvironment for *task_id* on its planned backend, or None
+    (an env another terminal policy cached under the same key is not this task's)."""
     from terminal_backends.hosted_scope import admit_env, hosted_scope
-    from tools.terminal_tool import _active_environments, _env_lock, _resolve_container_task_id
+    from tools.terminal_tool import (  # health: allow PLC0415 -- tools.terminal_tool imports this module; the cache is read at call time
+        _cached_env_on_backend, _env_lock, _planned_backends, _resolve_container_task_id)
     lookup = _resolve_container_task_id(task_id)
+    backends = _planned_backends(task_id)
     with _env_lock:
         if hosted_scope() is not None:
-            return admit_env(_active_environments.get(lookup))
-        return _active_environments.get(lookup) or _active_environments.get(task_id)
+            return admit_env(_cached_env_on_backend(lookup, backends))
+        return _cached_env_on_backend(lookup, backends) or _cached_env_on_backend(task_id, backends)
 
 
 def ensure_task_env(task_id: Optional[str] = None):

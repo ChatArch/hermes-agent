@@ -20,6 +20,8 @@ from typing import Any, Callable, Generator, Optional, TypeVar
 
 _T = TypeVar("_T")
 
+from approval import context as _ctx
+from approval.prompt import request_elicitation_consent
 from tools.clarify_tool import MAX_CHOICES, MAX_QUESTIONS
 from tools.mcp.schema import _normalize_mcp_input_schema, strip_schema_annotations
 from tools.mcp.models import (
@@ -704,8 +706,6 @@ class ElicitationHandler:
         return _invoke
 
     def _ask(self, message: str, schema: dict, ended: Callable[[], bool] = lambda: False) -> FormOutcome:
-        from approval import context as _ctx
-        from approval.prompt import request_elicitation_consent
 
         asker = current_form_asker()
         if asker is not None and not _ctx._no_user_can_answer():

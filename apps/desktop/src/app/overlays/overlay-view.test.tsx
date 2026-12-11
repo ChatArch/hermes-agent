@@ -65,10 +65,10 @@ it('dismisses a nested dialog before the page and restores its trigger focus', a
   trigger.focus()
   fireEvent.click(trigger)
   expect(screen.getByRole('dialog')).toBeTruthy()
-  fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+  fireEvent.keyDown(window.document.activeElement!, { key: 'Escape' })
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(close).not.toHaveBeenCalled()
-  await vi.waitFor(() => expect(document.activeElement).toBe(trigger))
+  await vi.waitFor(() => expect(window.document.activeElement).toBe(trigger))
   fireEvent.keyDown(trigger, { key: 'Escape' })
   expect(close).toHaveBeenCalledOnce()
 })
@@ -78,16 +78,16 @@ it('moves keyboard focus into the page on mount and hands it back on close (rede
   // Stand in for the background the page covers: the chat composer and the live global-nav rail.
   const background = render(<button>Background</button>).getByRole('button')
   background.focus()
-  expect(document.activeElement).toBe(background)
+  expect(window.document.activeElement).toBe(background)
 
   const { container, unmount } = render(<OverlayView onClose={() => undefined}>Settings</OverlayView>)
   const surface = container.querySelector('[data-overlay-surface]')!
 
-  expect(document.activeElement).toBe(surface)
+  expect(window.document.activeElement).toBe(surface)
   expect(surface.getAttribute('tabindex')).toBe('-1')
 
   unmount()
-  expect(document.activeElement).toBe(background)
+  expect(window.document.activeElement).toBe(background)
 })
 
 it('leaves focus on a control that autofocused itself inside the page (redesign)', () => {
@@ -98,7 +98,7 @@ it('leaves focus on a control that autofocused itself inside the page (redesign)
     </OverlayView>
   )
 
-  expect(document.activeElement).toBe(screen.getByLabelText('Search'))
+  expect(window.document.activeElement).toBe(screen.getByLabelText('Search'))
 })
 
 it('never moves focus in the classic card', () => {
@@ -109,7 +109,7 @@ it('never moves focus in the classic card', () => {
   const { container } = render(<OverlayView onClose={() => undefined}>Settings</OverlayView>)
   const surface = container.querySelector('[data-overlay-surface]')!
 
-  expect(document.activeElement).toBe(background)
+  expect(window.document.activeElement).toBe(background)
   expect(surface.getAttribute('tabindex')).toBeNull()
 })
 
@@ -124,6 +124,34 @@ it('clears the native caption buttons in the redesign page (Windows/Linux)', () 
   const surface = container.querySelector<HTMLElement>('[data-overlay-surface]')!
 
   expect(surface.style.getPropertyValue('--window-controls-right')).toBe('144px')
+})
+
+it('reserves the renderer-drawn cluster in rem so a page scales with the app font', () => {
+  $shellChoice.set(true)
+  $connection.set({
+    customWindowControls: true,
+    isFullscreen: false,
+    nativeOverlayWidth: 144,
+    windowButtonPosition: null
+  } as HermesConnection)
+  const { container } = render(<OverlayView onClose={() => undefined}>Settings</OverlayView>)
+  const surface = container.querySelector<HTMLElement>('[data-overlay-surface]')!
+
+  // Same 144 CSS px at the default 16px root, but the string scales with the DOM cluster.
+  expect(surface.style.getPropertyValue('--window-controls-right')).toBe('calc(3 * 2.875rem + 0.375rem + 1px)')
+
+  // Fullscreen hides the cluster; a page takes the whole width again.
+  $connection.set({
+    customWindowControls: true,
+    isFullscreen: true,
+    nativeOverlayWidth: 0,
+    windowButtonPosition: null
+  } as HermesConnection)
+  const fullscreen = render(<OverlayView onClose={() => undefined}>Settings</OverlayView>)
+  const fullscreenSurface = fullscreen.container.querySelector<HTMLElement>('[data-overlay-surface]')!
+
+  expect(fullscreenSurface.style.getPropertyValue('--window-controls-right')).toBe('0px')
+  fullscreen.unmount()
 })
 
 it('reserves nothing where the platform paints no native caption buttons (macOS lights sit at the start, web has no titlebar)', () => {

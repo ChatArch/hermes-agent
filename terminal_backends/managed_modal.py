@@ -13,12 +13,15 @@ import os
 import requests
 import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional, TypeVar, TYPE_CHECKING
 
 from terminal_backends.environment import BaseEnvironment, touch_activity_if_due
 from tools.context import is_interrupted
 from tools.managed_tool_gateway import resolve_managed_tool_gateway
 from terminal_backends.sudo_askpass import fill_timeout_token
+
+if TYPE_CHECKING:
+    from terminal_backends.environment_output import ProcessHandle
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +29,10 @@ _TERMINAL_EXEC_STATUSES = frozenset({"completed", "failed", "cancelled", "timeou
 _CLIENT_TIMEOUT_GRACE_SECONDS = 10.0
 
 
-def _coerce_number(value: Any, default: float) -> float:
+_NumberDefault = TypeVar("_NumberDefault", float, None)
+
+
+def _coerce_number(value: Any, default: _NumberDefault) -> float | _NumberDefault:
     try:
         return default if value is None else float(value)
     except (TypeError, ValueError):
@@ -80,12 +86,13 @@ class ManagedModalEnvironment(BaseEnvironment):
 
     def execute(self, command: str, cwd: str = "", *, timeout: int | None = None, stdin_data: str | None = None,
                 rewrite_compound_background: bool = True, bounded_capture: bool = False,
+                yield_handler: Callable[[ProcessHandle, str, str], dict] | None = None,
                 allow_cwd_fallback: bool = False) -> dict:
         # Signature parity with BaseEnvironment.execute only: the gateway runs commands
         # explicitly (no shell background rewriting) and returns the remote result in one
         # payload, so streaming-time bounding does not apply (the terminal tool's final
         # truncation still caps it), and the gateway resolves the cwd itself.
-        del rewrite_compound_background, bounded_capture, allow_cwd_fallback
+        del rewrite_compound_background, bounded_capture, yield_handler, allow_cwd_fallback
         exec_command, sudo_stdin = self._prepare_command(command)
         if sudo_stdin is not None:
             # Password lines lead the request's stdin, merged as in BaseEnvironment.execute.
@@ -183,7 +190,7 @@ class ManagedModalEnvironment(BaseEnvironment):
             raise RuntimeError("Managed Modal create did not return a sandbox id")
         return sandbox_id
 
-    def _request(self, method: str, path: str, *, json: dict[str, Any] | None = None, timeout: int = 30,
+    def _request(self, method: str, path: str, *, json: dict[str, Any] | None = None, timeout: float | tuple[float, float] = 30,
                  extra_headers: dict[str, str] | None = None) -> requests.Response:
         headers = {"Authorization": f"Bearer {self._nous_user_token}", "Content-Type": "application/json",
                    **(extra_headers or {})}

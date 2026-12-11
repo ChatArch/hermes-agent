@@ -127,6 +127,7 @@ class _UnboundedThreadExecutor(concurrent.futures.Executor):
             finally:
                 del fut
             with self._lock:
+                assert worker is not None
                 if not worker.parked:
                     self._threads.add(t)
 

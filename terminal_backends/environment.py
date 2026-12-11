@@ -20,7 +20,7 @@ import uuid
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, cast
 
 from hermes_constants import get_hermes_home
 from terminal_backends.teardown_scope import finalizer_must_hand_off, owner_scope, start_finalizer_worker
@@ -250,7 +250,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
     # Docker drops its container id, so the old object can't poll the job). Teardown then
     # settles them as lost so their pollers stop. A backend whose processes outlive cleanup()
     # and stay reachable through the same object (SSH reconnects) sets False so the poller keeps
-    # collecting the real result. Plugin contract: website/docs/developer-guide/terminal-environment-plugin.md.
+    # collecting the real result. Plugin contract: apps/docs/content/en/developer-guide/terminal-environment-plugin.md.
     cleanup_stops_processes: bool = True
 
     # Local and Docker override this because they resolve allowlisted values
@@ -573,6 +573,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     return {**self._finalize_wait_result(output, output.render(suffix="\n[Command interrupted]"), 130),
                             "hermes_interrupted": True}
                 if yield_handler is not None and consume_yield(watch_interrupt_tid):
+                    assert drain_stop is not None  # created with the yield handler above
                     drain_stop.set()
                     drain_thread.join(timeout=1)
                     try:
@@ -610,7 +611,9 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         # a long join here would itself indicate a bug in the drain loop.
         drain_thread.join(timeout=2)
         try:
-            proc.stdout.close()
+            stdout = proc.stdout
+            if stdout is not None:
+                stdout.close()
         except Exception:
             pass
         trace.natural_exit(proc.returncode)
@@ -836,7 +839,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         # Housekeeping from "/" (the background poller) or a one-off workdir must not move the session.
         self._update_cwd(result, move_session=moves_session)
         used = output_holder[0].control_value if output_holder else None
-        if allow_cwd_fallback and not used and (split := _split_cwd_marker(result.get("output", ""), self._cwd_fallback_marker)):
+        if allow_cwd_fallback and not used and (split := _split_cwd_marker(cast(str, result.get("output", "")), self._cwd_fallback_marker)):
             used, result["output"] = split  # login-shell noise printed ahead of the wrapper's line
         if used:
             cwd_fallback = cwd_fallback or {"requested": effective_cwd, "used": used}

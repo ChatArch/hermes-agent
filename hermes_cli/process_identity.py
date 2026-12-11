@@ -27,7 +27,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Iterator, Optional, Sequence
+from typing import Callable, Iterator, Optional, Sequence, cast
 
 from utils import atomic_json_write
 
@@ -777,7 +777,8 @@ def attach_self_to_kill_on_close_job() -> bool:
 
         from hermes_cli.update_lock import new_kill_on_close_job
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        load_dll = cast(type[ctypes.CDLL], vars(ctypes)["WinDLL"])
+        kernel32 = load_dll("kernel32", use_last_error=True)
         # Declared, or ctypes passes the 64-bit pseudo-handle -1 as a 32-bit int and the assign fails.
         kernel32.GetCurrentProcess.restype = wintypes.HANDLE
         kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
@@ -785,7 +786,8 @@ def attach_self_to_kill_on_close_job() -> bool:
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         job = new_kill_on_close_job(0x0800 | 0x1000)  # BREAKAWAY_OK | SILENT_BREAKAWAY_OK
         if not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
-            logger.debug("job object self-attach refused: winerror %s", ctypes.get_last_error())
+            get_last_error = cast(Callable[[], int], vars(ctypes)["get_last_error"])
+            logger.debug("job object self-attach refused: winerror %s", get_last_error())
             kernel32.CloseHandle(job)
             return False
         _JOB_HANDLE = job  # keep alive for the life of the process — never close

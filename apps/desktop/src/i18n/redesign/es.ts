@@ -8,6 +8,8 @@ export const esRedesign: RedesignOverlay = {
     newResultsTitle: (count: number) => `${count} resultados nuevos de rutinas`
   },
   sharedMetrics: {
+    collectedReliability:
+      'Estado de la app: fallos, velocidad de inicio y de respuesta, actualizaciones, conexiones de mensajería, cuántas máquinas de cada tipo conectas, cómo inician sesión y arrancan, y si la conexión funciona',
     sending:
       'Si compartes, Hermes envía las estadísticas a Nous una vez al día con un ID aleatorio para este agente. Salvo un aviso único de que Hermes se instaló, las estadísticas de antes de aceptar nunca se envían. Puedes cambiarlo cuando quieras en Configuración.',
     sendDesc:
@@ -211,8 +213,9 @@ export const esRedesign: RedesignOverlay = {
     },
     about: {
       channel: {
+        backendTitle: 'Canal de actualizaciones de la máquina',
         heldBody: (v: string) =>
-          `Esta versión es más reciente que la versión estable ${v}, y tus chats ya usan un entorno de ejecución de Hermes que ${v} no puede abrir. Hermes se queda en esta versión hasta que salga una versión estable más reciente.`
+          `Esta versión es más reciente que la versión ${v}, y tus chats ya usan un entorno de ejecución de Hermes que ${v} no puede abrir. Hermes se queda en esta versión hasta que salga una versión más reciente.`
       }
     },
     connections: {

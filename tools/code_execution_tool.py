@@ -11,6 +11,7 @@ per-call script ship, tool calls as request files polled via env.execute()
 scrubbing, interpreter/cwd), tools/code_execution_rpc.py (RPC servers).
 """
 
+from terminal_backends.hosted_scope import admit_env
 from gateway.ssh_switch_env import cached_env, publish_env
 from gateway.ssh_switch_state import assert_snapshot, runtime_config_snapshot
 import json
@@ -416,30 +417,36 @@ def _get_or_create_env(task_id: str):
     """``(env, env_type)`` — the environment the terminal/file tools share for *task_id*, created on
     first use (same double-checked per-task lock pattern as file_tools._get_file_ops)."""
     from terminal_backends.backends import (_container_config_from_config, _create_environment,
-                                              _local_config_from_config, _ssh_config_from_config)
+                                              _local_config_from_config, _ssh_config_from_config,
+                                              task_env_type)
     from tools.terminal_tool import (
-        _active_environments, _env_lock, _get_env_config, _last_activity,
-        _start_cleanup_thread, _creation_locks, _creation_locks_lock, _task_env_overrides,
+        _active_environments, _env_lock, _get_env_config, _last_activity, _lookup_active_env,
+        _start_cleanup_thread, _creation_locks, _creation_locks_lock,
         _resolve_container_task_id, _resolve_task_host_cwd, _is_container_backend, _select_image,
-        resolve_task_overrides, apply_task_env_overrides,
+        _task_backends, resolve_task_overrides,
     )
     selected_overrides = resolve_task_overrides(task_id)
     config, snapshot = runtime_config_snapshot(task_id, selected_overrides, _get_env_config())
     effective_task_id = _resolve_container_task_id(task_id)
-    from terminal_backends.hosted_scope import admit_env
+    # The backend the terminal and file tools plan for this task: a cached env on another one is
+    # never reused, and a bound backend (``device``) is created as such, not as the configured one.
+    env_type = task_env_type(config, selected_overrides)
+    backends = _task_backends(env_type, selected_overrides)
     def _cached():
-        return admit_env(cached_env(snapshot, _active_environments, _last_activity, _env_lock, (effective_task_id,)))
+        if snapshot is not None:
+            return admit_env(cached_env(snapshot, _active_environments, _last_activity, _env_lock, (effective_task_id,)))
+        with _env_lock:
+            return _lookup_active_env(effective_task_id, None, backends)
     env = _cached()
     if env is not None:
-        return env, config["env_type"]
+        return env, env_type
     with _creation_locks_lock:
         task_lock = _creation_locks.setdefault(effective_task_id, threading.Lock())
     with task_lock:
         env = _cached()
         if env is not None:
-            return env, config["env_type"]
+            return env, env_type
         overrides = selected_overrides
-        env_type = config["env_type"]
         container_config = None
         if _is_container_backend(env_type):
             # Shared shaper: execute_code's own key subset dropped docker_extra_args / docker_forward_env /

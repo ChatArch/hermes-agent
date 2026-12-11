@@ -82,9 +82,9 @@ const TONE_STYLES: Record<EmptyStateTone, { cube: string; primary: string }> = {
     primary: 'border-border bg-background text-foreground hover:bg-accent'
   },
   warning: {
-    cube: 'text-amber-500/70 dark:text-amber-300/70',
+    cube: 'text-ds-warning/70',
     primary:
-      'border-amber-400/40 bg-amber-50 text-amber-900 hover:bg-amber-100 dark:border-amber-300/30 dark:bg-amber-300/15 dark:text-amber-100 dark:hover:bg-amber-300/20'
+      'border-ds-warning/40 bg-ds-warning/10 text-ds-warning hover:bg-ds-warning/15'
   }
 }
 
@@ -721,6 +721,7 @@ export function SourceView({ filePath, language, text }: { filePath?: string; la
                     className={cn(
                       'h-5 w-9 pr-2 leading-5 tabular-nums transition-colors',
                       filePath && 'cursor-pointer',
+                      // A line-selection highlight, not a status: stays off the ds- status roles.
                       selected
                         ? 'bg-amber-200/45 text-amber-900 dark:bg-amber-300/20 dark:text-amber-100'
                         : filePath && 'hover:text-foreground'
@@ -864,6 +865,27 @@ function useInPlaceRenameReset(
   }, [filePath, reloadKey])
 }
 
+/** Decode the text reader's flags once for both display and optional working-tree diff loading. */
+function textPreviewContent(
+  result: Awaited<ReturnType<typeof readTextPreview>>,
+  language: string | undefined,
+  forcePreview: boolean
+): { shouldBlock: boolean; state: LocalPreviewState } {
+  const shouldBlock = !forcePreview && (result.binary || (result.byteSize ?? 0) > TEXT_PREVIEW_MAX_BYTES)
+
+  return {
+    shouldBlock,
+    state: {
+      binary: result.binary,
+      byteSize: result.byteSize,
+      language: result.language || language || 'text',
+      loading: false,
+      text: shouldBlock ? undefined : result.text,
+      truncated: result.truncated
+    }
+  }
+}
+
 export function LocalFilePreview({ autoReloadKey = 0, onClose, onSelectRendered, reloadKey, sessionId, target }: {
   autoReloadKey?: number
   onClose?: () => void
@@ -981,16 +1003,9 @@ export function LocalFilePreview({ autoReloadKey = 0, onClose, onSelectRendered,
         const result = await readTextPreview(filePath, sessionId)
 
         if (active) {
-          const shouldBlock = !forcePreview && (result.binary || (result.byteSize ?? 0) > TEXT_PREVIEW_MAX_BYTES)
+          const { shouldBlock, state: loaded } = textPreviewContent(result, target.language, forcePreview)
 
-          setState({
-            binary: result.binary,
-            byteSize: result.byteSize,
-            language: result.language || target.language || 'text',
-            loading: false,
-            text: shouldBlock ? undefined : result.text,
-            truncated: result.truncated
-          })
+          setState(loaded)
 
           // Best-effort: fetch the file's working-tree-vs-HEAD diff so the
           // preview can offer a DIFF view when there are uncommitted changes.
@@ -1237,7 +1252,7 @@ export function LocalFilePreview({ autoReloadKey = 0, onClose, onSelectRendered,
           trailing={<EditControls dirty={dirty} onCancel={cancelEdit} onSave={() => void saveEdit()} saving={saving} />}
         />
         {conflict && (
-          <div className="shrink-0 border-b border-amber-400/40 bg-amber-50 px-3 py-2 text-[0.7rem] text-amber-900 dark:border-amber-300/30 dark:bg-amber-300/10 dark:text-amber-100">
+          <div className="shrink-0 border-b border-ds-warning/40 bg-ds-warning/10 px-3 py-2 text-[0.7rem] text-ds-warning">
             <div className="font-semibold">{t.preview.diskChangedTitle}</div>
             <div className="mt-0.5 leading-relaxed">{t.preview.diskChangedBody}</div>
             <div className="mt-1.5 flex gap-3">

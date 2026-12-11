@@ -1105,7 +1105,7 @@ def _pool_codex_credential(exclude_access_tokens: Collection[str] = ()) -> tuple
             in_cooldown = reset_at is not None and reset_at > time.time()
             # A revoked (DEAD) row never serves a request: resolving it made model pickers list
             # fallback models while a healthy row sat behind it (#140838).
-            if _nonempty_str(token) and not in_cooldown and entry.get("last_status") != "dead":
+            if isinstance(token, str) and _nonempty_str(token) and not in_cooldown and entry.get("last_status") != "dead":
                 if token.strip() in exclude_access_tokens:
                     continue
                 return token.strip(), _stripped(entry.get("base_url"))

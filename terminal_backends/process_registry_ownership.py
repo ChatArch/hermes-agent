@@ -3,10 +3,16 @@
 import subprocess
 import threading
 from contextlib import suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from gateway.systemd_scope import _is_supervised_gateway_process, _stop_systemd_unit
 from hermes_cli.process_identity import own_process_groups, release_process_groups, spawn_owned
+
+
+class _OwnedPopenMetadata(Protocol):
+    """The foreground command's process-group ownership tag, transferred with its Popen."""
+
+    _hermes_owned_pgid: int | None
 
 
 class ProcessOwnershipMixin:
@@ -15,6 +21,10 @@ class ProcessOwnershipMixin:
     sweeps only run while we are alive, and a killed CLI/TUI/worker left every job running on init.
     ``ProcessSession._owned_pgid`` is that group, cleared by the one release so a recycled pgid is
     never unregistered on someone else's behalf. The subclass supplies ``_terminate_host_pid``."""
+
+    if TYPE_CHECKING:
+        @classmethod
+        def _terminate_host_pid(cls, pid: int, expected_start: int | None = None) -> None: ...
 
     # Set by recover_from_checkpoint: this host re-adopts the jobs a crashed predecessor left
     # running, so its own jobs must outlive its crash the same way (see _owns_job).
@@ -60,20 +70,21 @@ class ProcessOwnershipMixin:
         `process kill` / checkpoint recovery has nothing to stop, and a double-forked descendant
         survives inside that cgroup."""
         session.systemd_unit = getattr(proc, "_hermes_scope_unit", "") or ""
-        owned_pgid, proc._hermes_owned_pgid = getattr(proc, "_hermes_owned_pgid", None), None
+        owned_pgid = getattr(proc, "_hermes_owned_pgid", None)
+        cast(_OwnedPopenMetadata, proc)._hermes_owned_pgid = None
         if owned_pgid is not None and self._owns_job(False):
             session._owned_pgid = owned_pgid
         elif owned_pgid is not None:
             release_process_groups([owned_pgid])
 
-    def _return_handoff_group(self, session: Any, proc: subprocess.Popen, owned_pgid: Any) -> None:
+    def _return_handoff_group(self, session: Any, proc: subprocess.Popen, owned_pgid: int | None) -> None:
         """The handoff failed (the reader could not start): the foreground wait resumes and must own
         the group again, covered by the supervisor, so its own completion releases it."""
         with self._owned_pgid_lock:
             session._owned_pgid = None
         if owned_pgid is not None:
             own_process_groups([owned_pgid])  # re-covers a group the gateway path released
-            proc._hermes_owned_pgid = owned_pgid
+            cast(_OwnedPopenMetadata, proc)._hermes_owned_pgid = owned_pgid
 
     def _release_job_group(self, session: Any) -> None:
         """The job's own process exited or was killed: stop covering its group. What it left behind on

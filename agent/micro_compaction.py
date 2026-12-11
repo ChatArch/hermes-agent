@@ -15,8 +15,13 @@ from agent.compaction_events import publish_micro
 from agent.context_compressor_telemetry import _safe_int
 from agent.conversation_compression_scaffolding import is_user_role_scaffolding
 from session_rules.turns import _content_text_for_contains, record_absorbed_message
-from agent.message_metadata import typed_ask_text
+from agent.message_metadata import data_use_requirement, stamp_data_use, typed_ask_text
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_tokens_rough
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from agent.context_compressor import ContextCompressor
 
 # Log name parity with the origin module.
 logger = logging.getLogger("agent.context_compressor")
@@ -181,7 +186,7 @@ class MicroCompactionMixin:
         """Return True when the rolling summary is large enough to defrag."""
         return estimate_tokens_rough(self._micro_compact_rolling_summary) >= self._micro_compact_defrag_threshold_tokens
 
-    def _micro_language_reference(self, messages: list[dict[str, Any]]) -> str:
+    def _micro_language_reference(self: ContextCompressor, messages: list[dict[str, Any]]) -> str:
         """The newest real user message (protected tail included: a language switch counts) as the user
         typed it, redacted and capped; "" when none. A ``/skill`` turn's English activation note and
         skill body are not the user's words, so they never fill the sample (``_typed_user_text``)."""
@@ -195,7 +200,7 @@ class MicroCompactionMixin:
                 return cc._redact_compaction_text(typed.strip())[:_LANGUAGE_REFERENCE_CHARS]
         return ""
 
-    def _summary_language_anchor(self, turns: list[dict[str, Any]]) -> str:
+    def _summary_language_anchor(self: ContextCompressor, turns: list[dict[str, Any]]) -> str:
         """The language rule again, with the user's latest typed message as its reference, for the
         END of a batch summary request; "" when *turns* hold no user message. The opening rule alone
         loses to what the model reads last: an English previous summary, English tool output and the
@@ -204,7 +209,7 @@ class MicroCompactionMixin:
         return (f"\n\n{_cc()._SECTION_INSTRUCTIONS[True]['language']}The user's latest message, for its "
                 f"language only:\n{reference}") if reference else ""
 
-    def _defrag_rolling_summary(self, messages: list[dict[str, Any]]) -> bool:
+    def _defrag_rolling_summary(self: ContextCompressor, messages: list[dict[str, Any]]) -> bool:
         """Re-summarize the rolling summary text and rewrite the marker in place.
         Transcript-shape-neutral (no splice, no cursor move). Returns True when it rewrote."""
         old_summary = self._micro_compact_rolling_summary
@@ -243,7 +248,7 @@ class MicroCompactionMixin:
         self._micro_compact_last_failure_cursor = -1
 
     def _micro_compact(
-        self, messages: list[dict[str, Any]], *, turn_session_id: Optional[str] = None,
+        self: ContextCompressor, messages: list[dict[str, Any]], *, turn_session_id: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         """Run one round of micro-compaction (entry point from ``finalize_turn()``). Returns the
         (possibly modified) list and syncs the session DB via ``archive_and_compact`` (the
@@ -524,6 +529,9 @@ class MicroCompactionMixin:
             # Micro markers absorb only assistant/tool content; user turns stay in the transcript.
             cc.COMPRESSED_SUMMARY_HAS_USER_TURN_KEY: False,
         }
+        # The marker carries the requirement of the rows it absorbs, earlier markers included.
+        stamp_data_use(summary_msg, sorted(data_use_requirement(
+            [*messages[splice_start:splice_end], *(m for m in messages if _is_micro_marker(m))])))
         result = messages[:splice_start] + [summary_msg] + messages[splice_end:]
 
         # Cumulative summary: keep only the newest marker. Drop an older one only if supersede AND

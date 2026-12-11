@@ -16,10 +16,14 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
+from typing import cast
 
 from agent.redact_secret_sources import MIN_KNOWN_SECRET_CHARS, publish_secret_source_values
 from hermes_constants import get_hermes_home
-from terminal_backends.sudo_askpass import SUDO_ASKPASS_PREFIX, SUDO_ASKPASS_SUFFIX
+from terminal_backends.sudo_askpass import (
+    SUDO_ASKPASS_PREFIX, SUDO_ASKPASS_SUFFIX, SUDO_ASKPASS_TIMEOUT_TOKEN, build_prologue,
+    has_background_sudo, has_own_stdin_or_askpass, sudo_command_words,
+)
 from utils import env_var_enabled
 
 # Log-record parity with the origin module.
@@ -194,10 +198,11 @@ def _read_hidden_password(result: dict) -> None:
     """Read one line with echo disabled into ``result``. Uses msvcrt on Windows, /dev/tty on Unix."""
     tty_fd = old_attrs = None
     try:
-        chars = []
         if platform.system() == "Windows":
             import msvcrt
-            while (c := msvcrt.getwch()) not in {"\r", "\n"}:
+            getwch = cast(Callable[[], str], vars(msvcrt)["getwch"])
+            chars: list[str] = []
+            while (c := getwch()) not in {"\r", "\n"}:
                 if c == "\x03":
                     raise KeyboardInterrupt
                 chars.append(c)
@@ -209,9 +214,10 @@ def _read_hidden_password(result: dict) -> None:
             new_attrs = termios.tcgetattr(tty_fd)
             new_attrs[3] = new_attrs[3] & ~termios.ECHO
             termios.tcsetattr(tty_fd, termios.TCSAFLUSH, new_attrs)
+            raw_chars: list[bytes] = []
             while (b := os.read(tty_fd, 1)) and b not in {b"\n", b"\r"}:
-                chars.append(b)
-            result["password"] = b"".join(chars).decode("utf-8", errors="replace")
+                raw_chars.append(b)
+            result["password"] = b"".join(raw_chars).decode("utf-8", errors="replace")
     except (KeyboardInterrupt, Exception):
         result["password"] = ""
     finally:
@@ -308,7 +314,9 @@ _SHELL_WORD_RE = re.compile(r"""(?:'[^']*'?|"(?:\\.|[^"])*"?|\\.|[^\s;|&()])*"""
 
 def _read_shell_token(command: str, start: int) -> tuple[str, int]:
     """Read one shell token, preserving quotes/escapes, starting at *start*."""
-    end = _SHELL_WORD_RE.match(command, start).end()  # type: ignore[union-attr]  (`*` always matches)
+    match = _SHELL_WORD_RE.match(command, start)
+    assert match is not None  # `*` matches at every valid scanner position
+    end = match.end()
     return command[start:end], end
 
 
@@ -550,10 +558,6 @@ def _transform_sudo_command(
     if has_configured_password or sudo_password:
         # Registered before the line reaches stdin, so no output of this command can carry it unmasked.
         _register_piped_sudo_password(sudo_password)
-        from terminal_backends.sudo_askpass import (
-            SUDO_ASKPASS_TIMEOUT_TOKEN, build_prologue, has_background_sudo, has_own_stdin_or_askpass,
-            sudo_command_words,
-        )
         # sudo -S reads one line per invocation: compound `sudo a && sudo b` needs one line each.
         # The askpass form gets the same lines: its prologue takes them off stdin once the helper
         # is set up, and leaves them for ``-S`` when setup fails at run time.

@@ -1,6 +1,7 @@
 import { compactNumber } from '@hermes/shared'
 import { useNavigate } from 'react-router'
 
+import { navigateWithFeedback } from '@/app/stable-navigate'
 import { Button } from '@/components/ui/button'
 import { type ProfileScope, profileScopeKey } from '@/hermes'
 import { useI18n } from '@/i18n'
@@ -85,7 +86,7 @@ export function ToolsetDetail({
                   }
                 }
 
-                navigate(`${SETTINGS_ROUTE}?${query}`)
+                navigateWithFeedback(navigate, `${SETTINGS_ROUTE}?${query}`)
               }}
               size="xs"
               variant="textStrong"

@@ -112,6 +112,13 @@ def _fences(task: Mapping[str, Any]) -> dict[str, int]:
 class HostedRoomRuntime:
     """Run queued hosted-room tasks independently of Desktop connections."""
 
+    lease_ttl_seconds: float
+    poll_interval_seconds: float
+    active_poll_interval_seconds: float
+    turn_timeout_seconds: float
+    indeterminate_defer_seconds: float
+    idle_poll_backoff_max_seconds: float
+
     def __init__(
         self, *, store: Persistence, placement: HostedPlacement,
         rooms: Iterable[HostedRoomBinding] | Callable[[], Iterable[HostedRoomBinding]],

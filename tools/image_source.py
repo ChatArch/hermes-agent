@@ -9,6 +9,7 @@ hosted scope there are no host reads at all: every path is read in the agent's o
 """
 from __future__ import annotations
 
+from terminal_backends.config import translate_mounted_host_path
 from gateway.media_materializer import _parse_resource
 from gateway.ssh_switch_env import cached_env, publish_env
 from gateway.ssh_switch_state import assert_snapshot, runtime_config_snapshot
@@ -360,7 +361,6 @@ async def _resolve_container_fallback(
             f"'{p}' is not reachable inside the sandbox and no active sandbox "
             f"session is available to read it",
             src=src, origin="container")
-    from terminal_backends.config import translate_mounted_host_path
     translated = translate_mounted_host_path(
         str(p),
         getattr(env, "host_cwd", None) or "",

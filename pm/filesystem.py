@@ -16,6 +16,7 @@ import stat
 import sys
 import tempfile
 import time
+from typing import cast
 
 _LOCK_POLL_SECONDS = 0.05
 
@@ -294,8 +295,9 @@ class _AclApi:
         from ctypes import wintypes
 
         self.ctypes, handle, dword = ctypes, wintypes.HANDLE, wintypes.DWORD
-        self.advapi = advapi = ctypes.WinDLL("advapi32", use_last_error=True)
-        self.kernel32 = kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        load_dll = cast(type[ctypes.CDLL], vars(ctypes)["WinDLL"])
+        self.advapi = advapi = load_dll("advapi32", use_last_error=True)
+        self.kernel32 = kernel32 = load_dll("kernel32", use_last_error=True)
         advapi.SetNamedSecurityInfoW.argtypes = [wintypes.LPCWSTR, ctypes.c_int, dword, ctypes.c_void_p,
                                                  ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         advapi.SetNamedSecurityInfoW.restype = dword
@@ -516,5 +518,7 @@ def remove_tree(path: Path) -> None:
         os.chmod(failed, stat.S_IWRITE, **({"follow_symlinks": False} if os.chmod in os.supports_follow_symlinks else {}))
         func(failed)
 
-    handler = {"onexc": _retry_writable} if sys.version_info >= (3, 12) else {"onerror": _retry_writable}
-    shutil.rmtree(long_root(path), **handler)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(long_root(path), onexc=_retry_writable)
+    else:
+        shutil.rmtree(long_root(path), onerror=_retry_writable)

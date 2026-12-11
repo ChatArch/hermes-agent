@@ -14,7 +14,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Callable, Protocol
+from typing import IO, Callable, Protocol, cast
 
 from agent.redaction.exact_stream import ExactValueStreamScrubber
 from hermes_constants import get_hermes_home
@@ -65,7 +65,7 @@ class _BoundedOutputCollector:
         self._openers = tuple("\n" + marker for marker in trailing_markers if marker) if scrubber else ()
         self._trail = ""
         self._watch = watch if scrubber else None
-        self._watch_cues = tuple(case(cue) for cue in watch.cues
+        self._watch_cues = tuple(case(cue) for cue in self._watch.cues
                                  for case in (str.lower, str.upper, str.capitalize)) if self._watch else ()
         # The raw line still open at the end of the last chunk; None while skipping a line too long to search.
         self._watch_line: str | None = ""
@@ -189,6 +189,8 @@ class _BoundedOutputCollector:
 
     def _watch_raw(self, text: str, *, final: bool) -> None:
         """Search the lines *text* completes (all of it when *final*) for the watch pattern."""
+        watch, scrubber = self._watch, self._scrubber
+        assert watch is not None and scrubber is not None
         start = self._raw_chars - len(self._watch_line or "")
         self._raw_chars += len(text)
         if self._watch_line is None:  # inside a line too long to search: resume after its end
@@ -205,8 +207,8 @@ class _BoundedOutputCollector:
         if not any(cue in lines for cue in self._watch_cues):
             return
         # Raw text up to what the scrubber still holds is stored; masks only change lengths behind it.
-        stored = start + self._total_chars - (self._fed_chars - len(self._scrubber.held_back()))
-        for match in self._watch.pattern.finditer(lines):
+        stored = start + self._total_chars - (self._fed_chars - len(scrubber.held_back()))
+        for match in watch.pattern.finditer(lines):
             at = stored + match.start()
             hit = self._watch_hits.setdefault(match.group(), [at, at])
             hit[0], hit[1] = min(hit[0], at), max(hit[1], at)
@@ -244,11 +246,13 @@ class _BoundedOutputCollector:
         """The stream ended: cut each marker's control line out of the held text, then scrub the
         rest. As ``_split_cwd_marker`` reads the output, only a marker's last line counts, and only a
         whole ``\\n<marker>value<marker>`` line: any other marker text is the command's own output."""
+        scrubber = self._scrubber
+        assert scrubber is not None
         segments, self._trail = [self._trail], ""
         for opener in self._openers:
             segments = self._cut_control_line(segments, opener)
         for at, segment in enumerate(segments):
-            self._store_locked(self._scrubber.feed(segment) + (self._scrubber.flush() if at < len(segments) - 1 else ""))
+            self._store_locked(scrubber.feed(segment) + (scrubber.flush() if at < len(segments) - 1 else ""))
 
     def _cut_control_line(self, segments: list[str], opener: str) -> list[str]:
         marker = opener[1:]
@@ -397,6 +401,13 @@ def _finalize_wait_result(collector: _BoundedOutputCollector, rendered: str, ret
 
 
 # --- Stdin / spawn helpers ---
+class _StdinProcessMetadata(Protocol):
+    """Metadata attached to Popen for the asynchronous stdin writer's completion/error handoff."""
+
+    _hermes_stdin_errors: list[BaseException]
+    _hermes_stdin_thread: threading.Thread
+
+
 def _pipe_stdin(proc: subprocess.Popen, data: str) -> None:
     """Write *data* to proc.stdin on a daemon thread to avoid pipe-buffer deadlocks.
     Writes go through ``proc.stdin.buffer`` as UTF-8 bytes we encode ourselves: Windows
@@ -407,7 +418,8 @@ def _pipe_stdin(proc: subprocess.Popen, data: str) -> None:
     stdin is still closed in ``finally`` so the child sees EOF instead of hanging.
     """
     errors: list[BaseException] = []
-    proc._hermes_stdin_errors = errors
+    metadata = cast(_StdinProcessMetadata, proc)
+    metadata._hermes_stdin_errors = errors
 
     def _write():
         if proc.stdin is None:
@@ -434,7 +446,7 @@ def _pipe_stdin(proc: subprocess.Popen, data: str) -> None:
                 pass
 
     thread = threading.Thread(target=_write, daemon=True)
-    proc._hermes_stdin_thread = thread
+    metadata._hermes_stdin_thread = thread
     thread.start()
 
 
@@ -631,21 +643,27 @@ def _drain_fd_windows(proc, fd: int, output: _BoundedOutputCollector, decoder, s
     import msvcrt
 
     try:
-        raw_handle = msvcrt.get_osfhandle(fd)
+        # These APIs exist only on the Windows execution branch. Resolve the platform
+        # boundary dynamically so a POSIX type-check uses the same precise call signature.
+        get_osfhandle = cast(Callable[[int], int], vars(msvcrt)["get_osfhandle"])
+        raw_handle = get_osfhandle(fd)
     except OSError:
         return
     if raw_handle in (-1, 0):
         return
 
     handle = ctypes.c_void_p(raw_handle)
-    kernel32 = ctypes.windll.kernel32
+    peek_named_pipe = cast(
+        Callable[[ctypes.c_void_p, None, int, None, object, None], int],
+        vars(ctypes)["windll"].kernel32.PeekNamedPipe,
+    )
     available = ctypes.c_ulong(0)
     idle_after_exit = 0
     while True:
         if stop is not None and stop.is_set():
             return
         try:
-            ok = kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None)
+            ok = peek_named_pipe(handle, None, 0, None, ctypes.byref(available), None)
         except OSError:
             return
         if not ok:

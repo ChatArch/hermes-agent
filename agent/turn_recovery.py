@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import logging
 import locale
-import math
 import re
 import time
 from dataclasses import dataclass
@@ -31,7 +30,7 @@ from agent.message_sanitization import (
     _strip_images_from_messages, _strip_non_ascii, close_interrupted_tool_sequence, record_reasoning_field_rejection,
 )
 from agent.thinking_timeout_guidance import build_thinking_timeout_guidance, is_thinking_timeout
-from agent.vision_message_prep import _provider_model_key
+from agent.vision_message_prep import _image_error_max_dimension, _provider_model_key
 from agent.turn_failure_copy import (
     _NONRETRYABLE_LABELS, _REASON_EXTRA_LINES, CONTENT_POLICY_NEXT_STEPS, content_policy_copy, exhausted_copy, limit_reset_copy, nonretryable_copy,
     provider_label_for, site_copy, stamp_failure,
@@ -72,39 +71,6 @@ def _blines(agent: Any, *lines: str) -> None:
     """``_buffer_vprint`` each line (surfaces only if every retry+fallback exhausts)."""
     for line in lines:
         agent._buffer_vprint(line)
-
-
-def _image_error_max_dimension(error: Exception) -> Optional[int]:
-    """Extract a provider-reported image dimension ceiling, if present."""
-    parts = []
-    for value in (error, getattr(error, "message", None), getattr(error, "body", None)):
-        if value:
-            try:
-                parts.append(str(value))
-            except Exception:
-                pass
-    text = " ".join(parts).lower()
-    # OpenAI Codex Responses reports a tile-patch budget (ceil(w/32)×ceil(h/32))
-    # instead of a pixel ceiling. A square image is the worst case for the budget,
-    # so a per-side cap of isqrt(limit)*32 px keeps isqrt(limit)² ≤ limit — for the
-    # 30000-patch ceiling that is 5536 px. Without this the caller falls back to
-    # 8000 px and a 6000 px image that already exceeds the budget is skipped (#106337).
-    if "patches after processing" in text:
-        match = re.search(r"exceeding the limit of\s*(\d{2,7})", text)
-        if not match:
-            return None
-        max_dimension = math.isqrt(int(match.group(1))) * 32
-        return max_dimension if 512 <= max_dimension <= 8000 else None
-    if "image" not in text or "dimension" not in text or "max allowed size" not in text:
-        return None
-    match = re.search(r"max allowed size(?:\s+for [^:]+)?:\s*(\d{3,5})\s*pixels?", text)
-    if not match:
-        return None
-    try:
-        max_dimension = int(match.group(1))
-    except ValueError:
-        return None
-    return max_dimension if 512 <= max_dimension <= 8000 else None
 
 
 def _try_refresh_nous_paid_entitlement_credentials(agent) -> bool:
@@ -615,6 +581,82 @@ def _usage_window_reset_context(agent) -> dict[str, float]:
     return {"reset_at": resets_ms / 1000} if isinstance(resets_ms, (int, float)) and resets_ms > 0 else {}
 
 
+def _recover_rejected_effort(agent, api_error, sent: dict) -> bool:
+    """The rejected request carried an ENABLED config: the route refuses that reasoning level
+    (#100536: ``reasoning.effort: max`` on a Responses relay). A rejection listing the levels it
+    accepts (llama-server's chat template, #164122) gets the nearest one for this route; otherwise
+    the reasoning fields are omitted (route default), since resending would 400 identically. True when
+    the retry goes out at a listed level."""
+    from agent.reasoning_effort import chat_endpoint_efforts, clamp_config_to_levels, rejection_listed_efforts
+
+    # Only listed levels the request builder's entry clamp also keeps: one it remaps (a model's
+    # declared or catalog list lacks it) would go out as the rejected level again.
+    entry = chat_endpoint_efforts(agent.model, agent.base_url)
+    levels = tuple(lv for lv in rejection_listed_efforts(str(api_error)) if lv in entry)
+    clamped = clamp_config_to_levels(sent, levels)
+    if clamped is not None and clamped is not sent:
+        agent._reasoning_effort_levels = levels
+        _vlines(agent, f"⚠️  {agent.model} rejects reasoning effort {sent['effort']} — using {clamped['effort']} (it accepts {', '.join(levels)}), retrying...")
+        return True
+    _drop_rejected_effort(agent, sent)
+    return False
+
+
+def _drop_rejected_effort(agent, sent: dict) -> None:
+    """Omit the reasoning fields until the route changes (route default)."""
+    agent._reasoning_effort_rejected = True
+    _vlines(agent, f"⚠️  {agent.model} rejects reasoning effort {sent['effort']} — using the route's default until the route changes, retrying...")
+    logger.warning("%sReasoning-effort recovery: dropping reasoning config for %s", agent.log_prefix, agent.model)
+
+
+def _recover_reasoning_rejection(agent, api_error, _retry: TurnRetryState) -> bool:
+    """Route rejecting a reasoning disable: a reasoning-mandatory route (Nous Portal / OpenRouter,
+    e.g. GLM-5.3) 400s on ``reasoning: {enabled: false}``; a chat-only OpenAI-compatible relay
+    400s on the ``reasoning_effort: none`` the title/continuation disable projects (#114460).
+    The catalog guard in the provider profile normally swallows the first, but a process that
+    warmed its caps cache before the route flipped keeps sending it. One-shot: never send a
+    disable again on this route (the wire builder omits it → route default), queue a catalog
+    refresh so the guard is right next time (no-op for providers without a catalog), retry.
+    A rejected ENABLED level goes to ``_recover_rejected_effort``; when the retry at a level the
+    route's own 400 listed is refused too (a server listing a level its template then rejects), the
+    reasoning fields are dropped once, so the turn answers instead of failing on the spent rung."""
+    visit = route_visit(agent)
+    sent = getattr(agent, "_wire_reasoning_config", None)
+    if _retry.reasoning_mandatory_retry_visit == visit:
+        # Only the retry this rung clamped onto a listed level: a floor-effort retry keeps main's verdict.
+        if _retry.reasoning_clamp_visit != visit or _retry.reasoning_clamp_drop_visit == visit or not isinstance(sent, dict):
+            return False
+        _retry.reasoning_clamp_drop_visit = visit
+        _drop_rejected_effort(agent, sent)
+        return True
+    _retry.reasoning_mandatory_retry_visit = visit
+    if isinstance(sent, dict) and sent.get("enabled") is not False and sent.get("effort") not in (None, "none"):
+        if _recover_rejected_effort(agent, api_error, sent):
+            _retry.reasoning_clamp_visit = visit
+        return True
+    agent._reasoning_disable_rejected = True
+    # "Reasoning is mandatory ... cannot be disabled" understands the field and refuses only the
+    # OFF: step up to the floor effort (the closest the route allows to what the user asked for)
+    # rather than the route default. A relay that does not know the field at all keeps the
+    # drop (a floor would 400 the same way).
+    from agent.error_classifier import is_reasoning_required_rejection
+    agent._reasoning_floor_required = is_reasoning_required_rejection(str(api_error))
+    try:
+        from hermes_cli.models_reasoning_caps import refresh_reasoning_caps_async
+        refresh_reasoning_caps_async(agent.provider)
+    except Exception:
+        logger.debug("reasoning caps refresh not queued", exc_info=True)
+    if agent._reasoning_floor_required:
+        from agent.auxiliary_reasoning_floor import REASONING_FLOOR_EFFORT
+        _vlines(agent, f"⚠️  {agent.model} cannot disable reasoning — using effort={REASONING_FLOOR_EFFORT} until the route changes, retrying...")
+        logger.warning("%sReasoning-disable recovery: stepping reasoning up to %s for %s",
+                       agent.log_prefix, REASONING_FLOOR_EFFORT, agent.model)
+    else:
+        _vlines(agent, f"⚠️  {agent.model} rejects disabling reasoning — using the route's default until the route changes, retrying...")
+        logger.warning("%sReasoning-disable recovery: dropping reasoning disable for %s", agent.log_prefix, agent.model)
+    return True
+
+
 def recover_after_classification(
     agent: Any, api_error: Exception, classified: Any, _retry: TurnRetryState, *,
     status_code: Optional[int], error_context: Any, messages: list[dict[str, Any]],
@@ -695,47 +737,7 @@ def recover_after_classification(
             "messages with image parts found; surfacing original error."
         )
 
-    # Route rejecting a reasoning disable: a reasoning-mandatory route (Nous Portal / OpenRouter,
-    # e.g. GLM-5.3) 400s on ``reasoning: {enabled: false}``; a chat-only OpenAI-compatible relay
-    # 400s on the ``reasoning_effort: none`` the title/continuation disable projects (#114460).
-    # The catalog guard in the provider profile normally swallows the first, but a process that
-    # warmed its caps cache before the route flipped keeps sending it. One-shot: never send a
-    # disable again on this route (the wire builder omits it → route default), queue a catalog
-    # refresh so the guard is right next time (no-op for providers without a catalog), retry.
-    if (
-        classified.reason == FailoverReason.reasoning_mandatory
-        and _retry.reasoning_mandatory_retry_visit != route_visit(agent)
-    ):
-        _retry.reasoning_mandatory_retry_visit = route_visit(agent)
-        sent = getattr(agent, "_wire_reasoning_config", None)
-        if isinstance(sent, dict) and sent.get("enabled") is not False and sent.get("effort") not in (None, "none"):
-            # The rejected request carried an ENABLED config: the route refuses that reasoning
-            # level (#100536: ``reasoning.effort: max`` on a Responses relay). Dropping a disable
-            # would resend the identical request; omit the reasoning fields instead (route default).
-            agent._reasoning_effort_rejected = True
-            _vlines(agent, f"⚠️  {agent.model} rejects reasoning effort {sent['effort']} — using the route's default until the route changes, retrying...")
-            logger.warning("%sReasoning-effort recovery: dropping reasoning config for %s", agent.log_prefix, agent.model)
-            return True, recovered_with_pool
-        agent._reasoning_disable_rejected = True
-        # "Reasoning is mandatory ... cannot be disabled" understands the field and refuses only the
-        # OFF: step up to the floor effort (the closest the route allows to what the user asked for)
-        # rather than the route default. A relay that does not know the field at all keeps the
-        # drop (a floor would 400 the same way).
-        from agent.error_classifier import is_reasoning_required_rejection
-        agent._reasoning_floor_required = is_reasoning_required_rejection(str(api_error))
-        try:
-            from hermes_cli.models_reasoning_caps import refresh_reasoning_caps_async
-            refresh_reasoning_caps_async(agent.provider)
-        except Exception:
-            pass
-        if agent._reasoning_floor_required:
-            from agent.auxiliary_reasoning_floor import REASONING_FLOOR_EFFORT
-            _vlines(agent, f"⚠️  {agent.model} cannot disable reasoning — using effort={REASONING_FLOOR_EFFORT} until the route changes, retrying...")
-            logger.warning("%sReasoning-disable recovery: stepping reasoning up to %s for %s",
-                           agent.log_prefix, REASONING_FLOOR_EFFORT, agent.model)
-        else:
-            _vlines(agent, f"⚠️  {agent.model} rejects disabling reasoning — using the route's default until the route changes, retrying...")
-            logger.warning("%sReasoning-disable recovery: dropping reasoning disable for %s", agent.log_prefix, agent.model)
+    if classified.reason == FailoverReason.reasoning_mandatory and _recover_reasoning_rejection(agent, api_error, _retry):
         return True, recovered_with_pool
 
     # Provider rejected the image bytes; shrinking can't help, so strip image parts.
@@ -1301,7 +1303,9 @@ def max_retries_exhausted_result(
     if _keep_partial:
         result["final_response"] = _final_response
         result["partial"] = True
-    _stamp_limit_reset(result, agent, api_error, classified)
+    # A used-up free allowance is several limits at once: the soonest reset is no promise.
+    if _free_tier_kind != "rate_limited":
+        _stamp_limit_reset(result, agent, api_error, classified)
     if _free_tier_kind:
         _stamp_free_tier(result, _free_tier_kind, (
             _welcome_tier_guidance(classified, model=model, in_chat=True, door=False)
@@ -1377,7 +1381,8 @@ def abort_turn_on_interrupt(
     abort_message: str, interrupt_text: str,
 ) -> dict[str, Any]:
     """Announce ``abort_message``, close any open tool sequence with ``interrupt_text``,
-    persist, clear the interrupt and return the ``interrupted`` result dict."""
+    persist, clear the interrupt and return the ``interrupted`` result dict (with a leftover
+    ``pending_steer`` unless the interrupt is the user's own Stop)."""
     _vlines(agent, f"⚡ {abort_message}")
     # Empty-response recovery can leave a synthetic assistant+nudge pair after an
     # already-executed tool result. Strip only that request-local scaffold before
@@ -1385,13 +1390,19 @@ def abort_turn_on_interrupt(
     agent._drop_trailing_empty_response_scaffolding(messages)
     close_interrupted_tool_sequence(messages, interrupt_text, stopped=True)
     agent._persist_session(messages, conversation_history)
-    # The turn was stopped, not rebuilt: a pending steer was aimed at this turn's next
-    # tool iteration, which will no longer happen — drop it (hard-cancel semantics).
-    agent.clear_interrupt(hard_cancel=True)
-    return {
+    result = {
         "final_response": interrupt_text, "messages": messages, "api_calls": api_call_count,
         "completed": False, "interrupted": True,
     }
+    # Only the user's own Stop drops a pending steer (hard-cancel semantics). Any other interrupt
+    # (an incoming message, a watchdog) ends the turn the way the finalizer does: a ticketless
+    # steer is handed back as the next user turn and a ticketed transfer stays buffered for its
+    # owner to withdraw. This exit never reaches the finalizer, so the hand-back happens here.
+    from agent.interrupt_control import settle_turn_end_steer
+    _leftover_steer = settle_turn_end_steer(agent)
+    if _leftover_steer:
+        result["pending_steer"] = _leftover_steer
+    return result
 
 
 def interruptible_backoff_sleep(

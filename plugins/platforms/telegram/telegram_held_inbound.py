@@ -10,6 +10,11 @@ from typing import Optional
 from gateway.platforms.event import MessageEvent
 from gateway.platforms.helpers import cancel_task
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from plugins.platforms.telegram.adapter import TelegramAdapter
+
 logger = logging.getLogger("plugins.platforms.telegram.adapter")
 
 # Process-wide, so positions stay comparable when a replacement adapter adopts a predecessor's queue.
@@ -54,7 +59,7 @@ class TelegramHeldInboundMixin:
         if getattr(updater, "running", False):
             await _await_with_thread_deadline(updater.stop(), timeout=_UPDATER_STOP_TIMEOUT, label="stop_inbound")
 
-    async def settle_inbound_for_restart(self) -> bool:
+    async def settle_inbound_for_restart(self: "TelegramAdapter") -> bool:
         """Stop polling and drain fetched work, without closing dispatch or egress.
 
         False means retry at a later idle edge; recovery keeps ownership. On success the
@@ -100,12 +105,12 @@ class TelegramHeldInboundMixin:
             raise
         return True
 
-    async def _recover_after_restart_barrier_failure(self, app, reason: str) -> None:
+    async def _recover_after_restart_barrier_failure(self: "TelegramAdapter", app, reason: str) -> None:
         if self._app is app and not self._should_drop_delayed_delivery():
             message = f"Telegram {reason}; recovering without restarting the gateway"
             await self._go_fatal_network(message, "[%s] %s", self.name, message)
 
-    async def resume_inbound_after_restart(self) -> None:
+    async def resume_inbound_after_restart(self: "TelegramAdapter") -> None:
         """Undo a successful poll stop when cutover is deferred, preserving the Bot API queue."""
         app = self._app
         if self._webhook_mode or not app or self._should_drop_delayed_delivery() or self.has_fatal_error:
@@ -120,7 +125,7 @@ class TelegramHeldInboundMixin:
                 await self._recover_after_restart_barrier_failure(app, "polling could not resume")
             raise
 
-    async def _settle_delayed_inbound(self) -> None:
+    async def _settle_delayed_inbound(self: "TelegramAdapter") -> None:
         # Joining the producer isn't enough: a dispatch can hand its event to a debounce
         # timer, and a timer can pop the event before it finishes the gateway handoff.
         self._schedule_held_inbound_redispatch()
@@ -166,7 +171,7 @@ class TelegramHeldInboundMixin:
         if getattr(event, _ARRIVAL_ATTR, None) is None:
             setattr(event, _ARRIVAL_ATTR, next(_ARRIVALS))
 
-    def holds_unadmitted_input(self) -> bool:
+    def holds_unadmitted_input(self: "TelegramAdapter") -> bool:
         """Telegram's own buffers a process stop would lose (``gateway.run_watchers_idle.any_buffered_input``):
         albums and photo bursts before their flush, a flush committed but not dispatched, held updates."""
         return bool(self._media_group_events or self._media_group_tasks or self._pending_photo_batches

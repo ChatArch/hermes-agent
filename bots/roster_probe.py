@@ -18,6 +18,8 @@ import threading
 from collections.abc import Collection
 from pathlib import Path
 
+from hermes_constants import profile_layout_name, profile_layout_root
+
 _PROTOCOL_HEADING = "## Messaging other agents"
 # The legacy section through the next H2 heading (or EOF), plus the blank lines before it.
 _LEGACY_PROTOCOL_RE = re.compile(r"\n*" + re.escape(_PROTOCOL_HEADING) + r"[ \t]*\n.*?(?=\n## |\Z)", re.DOTALL)
@@ -63,11 +65,11 @@ def _swallow(fn, default):
 
 def _hermes_root(home: Path) -> Path:
     """Root ~/.hermes for both the default profile and named profiles."""
-    return home.parent.parent if home.parent.name == "profiles" else home
+    return profile_layout_root(home)
 
 
 def _profile_name(home: Path) -> str:
-    return home.name if home.parent.name == "profiles" else "default"
+    return profile_layout_name(home) or "default"
 
 
 def _handle(name: str, names: Collection[str]) -> str:
@@ -409,7 +411,9 @@ def capability_fingerprint(home: str | os.PathLike | None = None) -> str:
             cfg = load_config_readonly() or {}
         finally:
             reset_hermes_home_override(token)
-        skills_cfg = cfg.get("skills") if isinstance(cfg.get("skills"), dict) else {}
+        skills_cfg = cfg.get("skills")
+        if not isinstance(skills_cfg, dict):
+            skills_cfg = {}
         model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
         surface["model_capabilities"] = _model_prompt_capability_surface(model_cfg)
         surface["disabled_skills"] = sorted(str(s).lower() for s in (skills_cfg.get("disabled") or []))
@@ -417,7 +421,9 @@ def capability_fingerprint(home: str | os.PathLike | None = None) -> str:
         # tools.enabled_toolsets is written by no surface, so watching it left Bot Chats
         # blind to `hermes tools enable/disable` (#124211). Raw slices: an edit that leaves
         # the effective selection unchanged costs one spurious rebuild at most.
-        agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
+        agent_cfg = cfg.get("agent")
+        if not isinstance(agent_cfg, dict):
+            agent_cfg = {}
         surface["platform_toolsets"] = json.dumps(cfg.get("platform_toolsets") or {}, sort_keys=True, default=str)
         surface["disabled_toolsets"] = sorted(parse_config_string_list(agent_cfg.get("disabled_toolsets")))
         mcp = cfg.get("mcp_servers")

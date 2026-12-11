@@ -13,6 +13,7 @@ from __future__ import annotations
 import functools
 import ntpath
 import os
+from typing import Callable, cast
 
 
 @functools.cache
@@ -20,9 +21,12 @@ def _system_directory() -> str:
     import ctypes
 
     buf = ctypes.create_unicode_buffer(260)
-    length = ctypes.WinDLL("kernel32", use_last_error=True).GetSystemDirectoryW(buf, len(buf))
+    load_dll = cast(type[ctypes.CDLL], vars(ctypes)["WinDLL"])
+    length = load_dll("kernel32", use_last_error=True).GetSystemDirectoryW(buf, len(buf))
     if not 0 < length < len(buf):
-        raise ctypes.WinError(ctypes.get_last_error())
+        get_last_error = cast(Callable[[], int], vars(ctypes)["get_last_error"])
+        win_error = cast(Callable[[int], OSError], vars(ctypes)["WinError"])
+        raise win_error(get_last_error())
     return buf.value
 
 

@@ -6,7 +6,13 @@ Only processes without an ``env_ref`` (local and host-recovered ones) fall back 
 ``task_id``. ``owner_task_id`` is the raw spawning id, not an environment identity.
 """
 
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from _thread import LockType
+    from collections.abc import Callable
+    from terminal_backends.process_registry import ProcessSession
 
 
 def _in_env(session, key: str, env: Any) -> bool:
@@ -18,6 +24,14 @@ def _in_env(session, key: str, env: Any) -> bool:
 class ProcessEnvScopeMixin:
     """Environment-scoped queries for ``ProcessRegistry`` (which supplies ``_lock``, ``_running``,
     ``_any_running`` and ``_finish_exited``)."""
+
+    if TYPE_CHECKING:
+        _lock: LockType
+        _running: dict[str, ProcessSession]
+
+        def _any_running(self, predicate: Callable[[ProcessSession], bool]) -> bool: ...
+        def _finish_exited(self, session: ProcessSession, exit_code: int | None,
+                           reason: str = "exited", source: str = "") -> bool: ...
 
     def has_running_in_env(self, key: str, env: Any) -> bool:
         """Whether a still-running process lives in the environment cached under ``key`` as

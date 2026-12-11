@@ -13,10 +13,15 @@ import logging
 import os
 from pathlib import Path
 import time
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 from hermes_dir_acl import make_user_dir
 
 from hermes_constants import get_hermes_home
+
+if TYPE_CHECKING:
+    from codecs import IncrementalDecoder
+    from collections.abc import Callable
+    from terminal_backends.process_registry import ProcessSession
 
 logger = logging.getLogger("terminal_backends.process_registry")
 
@@ -78,6 +83,17 @@ def recorded_exit_code(log) -> Optional[int]:
 
 
 class ProcessOutputLogMixin:
+    if TYPE_CHECKING:
+        @staticmethod
+        def _clean_shell_noise(text: str) -> str: ...
+        def _ingest_output(self, session: ProcessSession, text: str, *, unless_exited: bool = False) -> None: ...
+        def _detached_host_fate(self, pid: int | None, expected_start: int | None) -> str: ...
+        def _finish_reader(self, session: ProcessSession, decoder: IncrementalDecoder,
+                           append: Callable[[str], None], label: str,
+                           wait: Callable[[], object], exit_code: Callable[[], int | None]) -> None: ...
+        def _finish_exited(self, session: ProcessSession, exit_code: int | None,
+                           reason: str = "exited", source: str = "") -> bool: ...
+
     """The subclass supplies ``_ingest_output``, ``_clean_shell_noise``, ``_finish_reader``,
     ``_finish_exited`` and ``_detached_host_fate``. See ProcessRegistry."""
 

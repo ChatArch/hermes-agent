@@ -33,6 +33,8 @@ from tools.file_operations_common import (
 from tools import file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
+from terminal_backends.backends import task_env_type
+from terminal_backends.config import _is_container_backend, coerce_ssh_remote_cwd
 from terminal_backends.workspace_paths import (
     _file_tool_paths_for_task, _is_remote_backend_task, _remote_display_path_for_task,
     _expand_tilde, _hosted_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
@@ -49,6 +51,7 @@ from tools.file_tools_read_tracking import (
     _patch_failure_tracker, _read_tracker, _read_tracker_lock, _record_not_found,
     _record_patch_failure, _reset_patch_failures, _task_data, _update_read_timestamp, is_programmatic_read)
 
+from terminal_backends.hosted_scope import admit_env
 from gateway.ssh_switch_env import cached_env, publish_env
 from gateway.ssh_switch_state import assert_snapshot, runtime_config_snapshot
 
@@ -271,15 +274,13 @@ _file_ops_cache: dict = {}
 def _create_terminal_env_for_file_ops(raw_task_id: str, task_id: str):
     """Build the terminal environment for *task_id* via the shared ``_create_configured_env``,
     so a file tool that runs before any terminal command still gets the configured backend."""
-    from terminal_backends.config import _is_container_backend, coerce_ssh_remote_cwd
     from tools.terminal_tool import (
         _create_configured_env, _get_env_config, _is_mounted_host_cwd, _is_unusable_container_cwd,
-        _resolve_task_host_cwd, _select_image, resolve_task_overrides, tool_session_cwd,
-        apply_task_env_overrides)
+        _resolve_task_host_cwd, _select_image, resolve_task_overrides, tool_session_cwd)
 
     overrides = resolve_task_overrides(raw_task_id)
     config, snapshot = runtime_config_snapshot(raw_task_id, overrides, _get_env_config())
-    env_type = config["env_type"]
+    env_type = task_env_type(config, overrides)
     try:
         recorded_cwd = tool_session_cwd(raw_task_id)
     except Exception:
@@ -323,20 +324,21 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
     with a registered env override keep their isolation. In a hosted scope every
     task id resolves to the agent's sandbox, so these operations run there.
     """
-    from terminal_backends.hosted_scope import admit_env
     from tools.terminal_tool import (
         _active_environments, _env_lock, _last_activity, _start_cleanup_thread,
-        _creation_locks, _creation_locks_lock, _resolve_container_task_id,
-        get_session_cwd, record_session_cwd)
+        _creation_locks, _creation_locks_lock, _cached_env_on_backend, _lookup_active_env,
+        _planned_backends, _resolve_container_task_id, get_session_cwd, record_session_cwd)
 
     raw_task_id = task_id or "default"
     from tools.terminal_tool import _get_env_config, resolve_task_overrides  # health: allow PLC0415 -- avoids file_tools/terminal_tool cycle
     _config, snapshot = runtime_config_snapshot(raw_task_id, resolve_task_overrides(raw_task_id), _get_env_config())
     task_id = _resolve_container_task_id(raw_task_id)
+    backends = _planned_backends(raw_task_id)
 
     # Fast path: cached AND built on the environment still registered for the key. The cleanup
     # thread may have killed it, and an eviction (degraded backend, sandbox image switch) drops it
     # without touching this cache, so a fresh env under the same key must not inherit the dead one.
+    # An env on a backend other than the planned one is never reused (``_cached_env_on_backend``).
     with _file_ops_lock:
         cached = _file_ops_cache.get(task_id)
     if snapshot is not None:
@@ -348,7 +350,7 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
     if cached is not None:
         assert_snapshot(snapshot)
         with _env_lock:
-            live = _active_environments.get(task_id)
+            live = _cached_env_on_backend(task_id, backends)
             if live is not None and live is cached.env:
                 _last_activity[task_id] = time.time()
                 return cached
@@ -360,7 +362,10 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
             # ``cached.cwd`` is a snapshot of the SHARED env's cwd at cache-build time, so it is not
             # attributable to this session (same class as the interrupted-command bug, #85658). Rescue a
             # session that has no record, but never overwrite a record the session wrote for itself.
-            old_cwd = getattr(cached, "cwd", None)
+            # A wrapper displaced because it runs on another backend (a local env under an ssh plan)
+            # holds a directory of that backend, never one for the planned env: nothing to rescue.
+            old_tag = getattr(getattr(cached, "env", None), "env_type", None)
+            old_cwd = None if isinstance(old_tag, str) and old_tag not in backends else getattr(cached, "cwd", None)
             if old_cwd:
                 try:
                     if get_session_cwd(raw_task_id) is None:
@@ -375,7 +380,11 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
 
     with task_lock:
         # Double-check: another thread may have created it while we waited.
-        terminal_env = admit_env(cached_env(snapshot, _active_environments, _last_activity, _env_lock, (task_id,)))
+        if snapshot is not None:
+            terminal_env = admit_env(cached_env(snapshot, _active_environments, _last_activity, _env_lock, (task_id,)))
+        else:
+            with _env_lock:
+                terminal_env = _lookup_active_env(task_id, None, backends)
         if terminal_env is None:
             env_type, terminal_env = _create_terminal_env_for_file_ops(raw_task_id, task_id)
             publish_env(snapshot, terminal_env, _active_environments, _last_activity, _env_lock, task_id)

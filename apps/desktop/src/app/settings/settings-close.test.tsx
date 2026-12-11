@@ -11,7 +11,7 @@ import { SettingsView } from './index'
 afterEach(() => {
   cleanup()
   $shellChoice.set(null)
-  delete document.documentElement.dataset.hermesDesktopHost
+  delete window.document.documentElement.dataset.hermesDesktopHost
 })
 
 function renderSettings(onClose: () => void) {
@@ -42,7 +42,7 @@ it('omits the stray floating close button in the redesign while keeping Escape',
 
 it('omits the stray close button in the redesigned browser host too', () => {
   $shellChoice.set(true)
-  document.documentElement.dataset.hermesDesktopHost = 'browser'
+  window.document.documentElement.dataset.hermesDesktopHost = 'browser'
   renderSettings(vi.fn())
 
   expect(screen.queryByRole('button', { name: 'Back' })).toBeNull()
@@ -51,7 +51,7 @@ it('omits the stray close button in the redesigned browser host too', () => {
 
 it('keeps classic’s one close button', () => {
   $shellChoice.set(false)
-  document.documentElement.dataset.hermesDesktopHost = 'browser'
+  window.document.documentElement.dataset.hermesDesktopHost = 'browser'
   const close = vi.fn()
   renderSettings(close)
 

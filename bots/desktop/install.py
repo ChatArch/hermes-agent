@@ -23,7 +23,7 @@ import subprocess
 import threading
 from pathlib import Path
 import time
-from typing import Callable, Optional
+from typing import Callable, Optional, TextIO
 
 from hermes_constants import hermes_home_key
 from bots.desktop import runtime
@@ -34,7 +34,7 @@ _install_lock = threading.Lock()
 # Installs are host-global but the gateway (Install card) and the CLI (`screen install`) are separate
 # processes, so the slot is a non-blocking flock on a file in the profile's state dir, held for the life
 # of the install.
-_slot_files: dict[str, object] = {}
+_slot_files: dict[str, TextIO] = {}
 
 
 NO_SUDO = -2  # install_packages: unprivileged host without sudo; the on_line stream carried the command to run as root
@@ -44,7 +44,7 @@ class InstallBusy(RuntimeError):
     pass
 
 
-def _try_flock(path: Path):
+def _try_flock(path: Path) -> TextIO | None:
     """Open + non-blocking exclusive flock; None when another process holds it."""
     import fcntl  # windows-footgun: ok — Linux-only runtime (is_supported_host)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -132,10 +132,12 @@ def _run(cmd: str, *, ask_password: Callable[[], str], on_line: Callable[[str], 
     proc = subprocess.Popen(  # windows-footgun: ok — Linux-only (is_supported_host)
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         env={**os.environ, **env}, start_new_session=True)  # detached-spawn: ok — awaited, group-killed on timeout
+    stdin, stdout = proc.stdin, proc.stdout
+    assert stdin is not None and stdout is not None  # both requested as PIPE above
     try:
         if stdin_payload is not None:
-            proc.stdin.write(stdin_payload.encode("utf-8"))  # type: ignore[union-attr]
-        proc.stdin.close()  # type: ignore[union-attr]
+            stdin.write(stdin_payload.encode("utf-8"))
+        stdin.close()
     except OSError:
         pass
     try:
@@ -145,7 +147,7 @@ def _run(cmd: str, *, ask_password: Callable[[], str], on_line: Callable[[str], 
         on_line(f"install timed out after {timeout_seconds:.0f}s; the package manager may still be running as root")
         return proc.returncode if proc.returncode is not None else -9
     finally:
-        proc.stdout.close()  # type: ignore[union-attr]
+        stdout.close()
         if proc.poll() is None:  # the drain raised (a failing on_line sink): the slot is released, so no orphan
             _kill_group(proc)
 
@@ -160,7 +162,9 @@ def _drain_until(proc: subprocess.Popen, on_line: Callable[[str], None], deadlin
     signal reaches a root-owned apt/dnf child, and that child keeps the pipe's write end open, so a
     blocking read would never see EOF and the profile's install slot would be held forever.
     """
-    fd = proc.stdout.fileno()  # type: ignore[union-attr]
+    stdout = proc.stdout
+    assert stdout is not None  # install children always have piped output
+    fd = stdout.fileno()
     buf = b""
     with selectors.DefaultSelector() as sel:
         sel.register(fd, selectors.EVENT_READ)

@@ -4,7 +4,7 @@ Runs commands in Daytona cloud sandboxes via the Python SDK. Persistent mode sto
 the sandbox on cleanup and resumes it next time, preserving the filesystem.
 """
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import contextlib
 import logging
 import math
@@ -18,6 +18,10 @@ from terminal_backends.environment_output import _ThreadedProcessHandle
 from terminal_backends.file_sync import (
     FileSyncManager, iter_sync_files, quoted_mkdir_command, quoted_rm_command, unique_parent_dirs)
 from terminal_backends.remote_common import ensure_lazy_dep
+
+if TYPE_CHECKING:
+    from daytona import Sandbox
+
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +54,7 @@ class DaytonaEnvironment(BaseEnvironment):
             raise ValueError("DAYTONA_API_KEY is not set for this profile: add it to this profile's .env "
                              "(or its secret source). Another profile's Daytona key is never used.")
         self._daytona = Daytona(DaytonaConfig(api_key=api_key))
-        self._sandbox = None
+        self._sandbox: Sandbox | None = None
         self._lock = threading.Lock()
 
         memory_gib, disk_gib = max(1, math.ceil(memory / 1024)), max(1, math.ceil(disk / 1024))
@@ -101,13 +105,21 @@ class DaytonaEnvironment(BaseEnvironment):
         self._sync_manager.sync(force=True)
         self.init_session()
 
+    @property
+    def _active_sandbox(self) -> "Sandbox":
+        """The SDK handle exists from construction until cleanup releases this environment."""
+        sandbox = self._sandbox
+        if sandbox is None:
+            raise RuntimeError("Daytona environment has been cleaned up")
+        return sandbox
+
     def _daytona_upload(self, host_path: str, remote_path: str) -> None:
         """Upload a single file via Daytona SDK."""
         # remote_path is a POSIX path on the sandbox; never run it through the
         # host's Path (Windows would mangle the separators into backslashes).
         parent = str(PurePosixPath(remote_path).parent)
-        self._sandbox.process.exec(quoted_mkdir_command([parent]))
-        self._sandbox.fs.upload_file(host_path, remote_path)
+        self._active_sandbox.process.exec(quoted_mkdir_command([parent]))
+        self._active_sandbox.fs.upload_file(host_path, remote_path)
 
     def _daytona_bulk_upload(self, files: list[tuple[str, str]]) -> None:
         """Upload many files in one multipart POST via ``sandbox.fs.upload_files()``."""
@@ -117,8 +129,8 @@ class DaytonaEnvironment(BaseEnvironment):
             return
         parents = unique_parent_dirs(files)
         if parents:
-            self._sandbox.process.exec(quoted_mkdir_command(parents))
-        self._sandbox.fs.upload_files(
+            self._active_sandbox.process.exec(quoted_mkdir_command(parents))
+        self._active_sandbox.fs.upload_files(
             [FileUpload(source=host_path, destination=remote_path) for host_path, remote_path in files])
 
     def _daytona_bulk_download(self, dest: Path) -> None:
@@ -127,21 +139,21 @@ class DaytonaEnvironment(BaseEnvironment):
         # PID-suffixed remote temp path avoids collisions if sync_back runs concurrently.
         remote_tar = f"/tmp/.hermes_sync.{os.getpid()}.tar"  # no-tmp: ok — remote sandbox path
         # --exclude: live sockets cannot be archived ("socket ignored") and must not fail the download.
-        self._sandbox.process.exec(
+        self._active_sandbox.process.exec(
             f"tar cf {shlex.quote(remote_tar)} --exclude='*.sock' -C / {shlex.quote(rel_base)}")
-        self._sandbox.fs.download_file(remote_tar, str(dest))
+        self._active_sandbox.fs.download_file(remote_tar, str(dest))
         with contextlib.suppress(Exception):  # best-effort cleanup
-            self._sandbox.process.exec(f"rm -f {shlex.quote(remote_tar)}")
+            self._active_sandbox.process.exec(f"rm -f {shlex.quote(remote_tar)}")
 
     def _daytona_delete(self, remote_paths: list[str]) -> None:
-        self._sandbox.process.exec(quoted_rm_command(remote_paths))
+        self._active_sandbox.process.exec(quoted_rm_command(remote_paths))
 
     def _ensure_sandbox_ready(self) -> None:
         """Restart sandbox if it was stopped (e.g., by a previous interrupt)."""
-        self._sandbox.refresh_data()
-        if self._sandbox.state in {self._SandboxState.STOPPED, self._SandboxState.ARCHIVED}:
-            self._sandbox.start()
-            logger.info("Daytona: restarted sandbox %s", self._sandbox.id)
+        self._active_sandbox.refresh_data()
+        if self._active_sandbox.state in {self._SandboxState.STOPPED, self._SandboxState.ARCHIVED}:
+            self._active_sandbox.start()
+            logger.info("Daytona: restarted sandbox %s", self._active_sandbox.id)
 
     def _before_execute(self) -> None:
         with self._lock:
@@ -150,7 +162,7 @@ class DaytonaEnvironment(BaseEnvironment):
 
     def _run_bash(self, cmd_string: str, *, login: bool = False, timeout: int = 120,
                   stdin_data: str | None = None):
-        sandbox, lock = self._sandbox, self._lock
+        sandbox, lock = self._active_sandbox, self._lock
         # Guarded by ``lock`` so cancel() and dispatch agree on whether the shell
         # has taken ownership of (opened + unlinked) the staged stdin file.
         state: dict[str, Any] = {"cancelled": False, "staged": None, "dispatched": False}

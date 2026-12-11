@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -312,7 +312,7 @@ def dev_fixture_subscription_state() -> Optional[SubscriptionState]:
     if name == "logged-out":
         return SubscriptionState(logged_in=False)
 
-    common = dict(logged_in=True, org_name="Acme Inc", org_id="org_acme", role="OWNER", portal_url=_DEV_FIXTURE_PORTAL)
+    common = SubscriptionState(logged_in=True, org_name="Acme Inc", org_id="org_acme", role="OWNER", portal_url=_DEV_FIXTURE_PORTAL)
     states: dict[str, dict[str, Any]] = {
         "free": dict(current=None, no_subscription=True, tiers=_dev_tiers(None)),
         "mid": _dev_plan("plus", "420"),
@@ -324,4 +324,4 @@ def dev_fixture_subscription_state() -> Optional[SubscriptionState]:
     }
     if name not in states:
         return SubscriptionState(logged_in=False, error=f"unknown HERMES_DEV_SUBSCRIPTION_FIXTURE: {name}")
-    return SubscriptionState(**{**common, **states[name]})
+    return replace(common, **states[name])

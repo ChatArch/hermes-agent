@@ -75,9 +75,10 @@ def account_card_extras(card: dict[str, Any]) -> dict[str, Any]:
     url = _http_url(card.get("connections_url"))
     if url:
         extras["connections_url"] = url
+    raw_links = card.get("links")
     links = [
         {"label": item["label"].strip(), "url": _http_url(item.get("url"))}
-        for item in (card.get("links") if isinstance(card.get("links"), list) else [])
+        for item in (raw_links if isinstance(raw_links, list) else [])
         if isinstance(item, dict) and isinstance(item.get("label"), str) and item["label"].strip()
         and _http_url(item.get("url"))
     ]

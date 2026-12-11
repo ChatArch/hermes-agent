@@ -4,15 +4,32 @@ import json
 import logging
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from agent.redact import redact_sensitive_text
 from gateway.systemd_scope import _stop_systemd_unit
+
+if TYPE_CHECKING:
+    from _thread import LockType
+    from collections.abc import Callable
+    from terminal_backends.process_registry import ProcessSession
 
 logger = logging.getLogger("terminal_backends.process_registry")
 
 
 class ProcessCheckpointMixin:
+    if TYPE_CHECKING:
+        _lock: LockType
+        _running: dict[str, ProcessSession]
+        _finished: dict[str, ProcessSession]
+        pending_watchers: list[dict[str, object]]
+
+        @staticmethod
+        def _safe_host_start_time(pid: int | None) -> int | None: ...
+        def _track_started(self, session: ProcessSession, reader_target: Callable[[ProcessSession], None],
+                           reader_name: str, extra_args: tuple = ()) -> None: ...
+        def _log_reader_loop(self, session: ProcessSession) -> None: ...
+
     def _detached_host_fate(self, pid: Optional[int], expected_start: Optional[int]) -> str:
         """Subclass supplies the live PID decision. See ProcessRegistry."""
         raise NotImplementedError

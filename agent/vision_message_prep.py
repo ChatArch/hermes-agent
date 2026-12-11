@@ -9,6 +9,8 @@ import base64
 import copy
 import hashlib
 import json
+import math
+import re
 import os
 import tempfile
 from pathlib import Path
@@ -138,7 +140,8 @@ class VisionMessagePrepMixin:
             from agent.image_routing import _lookup_supports_vision
             provider = (getattr(self, "provider", "") or "").strip()
             model = (getattr(self, "model", "") or "").strip()
-            return _lookup_supports_vision(provider, model, load_config()) is True
+            requested_provider = (getattr(self, "requested_provider", "") or "").strip()
+            return _lookup_supports_vision(provider, model, load_config(), requested_provider=requested_provider) is True
         except Exception:
             return False
 
@@ -327,3 +330,36 @@ class VisionMessagePrepMixin:
     def _is_qwen_portal(self) -> bool:
         """Return True when the base URL targets Qwen Portal."""
         return base_url_host_matches(self._base_url_lower, "portal.qwen.ai")
+
+
+def _image_error_max_dimension(error: Exception) -> Optional[int]:
+    """Extract a provider-reported image dimension ceiling, if present."""
+    parts = []
+    for value in (error, getattr(error, "message", None), getattr(error, "body", None)):
+        if value:
+            try:
+                parts.append(str(value))
+            except Exception as exc:
+                logger.debug("Cannot format image dimension error (%s)", type(exc).__name__, exc_info=True)
+    text = " ".join(parts).lower()
+    # OpenAI Codex Responses reports a tile-patch budget (ceil(w/32)×ceil(h/32))
+    # instead of a pixel ceiling. A square image is the worst case for the budget,
+    # so a per-side cap of isqrt(limit)*32 px keeps isqrt(limit)² ≤ limit — for the
+    # 30000-patch ceiling that is 5536 px. Without this the caller falls back to
+    # 8000 px and a 6000 px image that already exceeds the budget is skipped (#106337).
+    if "patches after processing" in text:
+        match = re.search(r"exceeding the limit of\s*(\d{2,7})", text)
+        if not match:
+            return None
+        max_dimension = math.isqrt(int(match.group(1))) * 32
+        return max_dimension if 512 <= max_dimension <= 8000 else None
+    if "image" not in text or "dimension" not in text or "max allowed size" not in text:
+        return None
+    match = re.search(r"max allowed size(?:\s+for [^:]+)?:\s*(\d{3,5})\s*pixels?", text)
+    if not match:
+        return None
+    try:
+        max_dimension = int(match.group(1))
+    except ValueError:
+        return None
+    return max_dimension if 512 <= max_dimension <= 8000 else None

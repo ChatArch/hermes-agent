@@ -247,7 +247,8 @@ def _segment_prompt_page(db, session_id, row_id, limit, tool_preview_chars, extr
         if tool_preview_chars is not None:
             cols_sql, preview_params = build_tool_preview_select(
                 conn, "m", limit=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names, named=True)
-            row_params = {**params, **preview_params}
+            row_params = dict(params)
+            row_params.update(preview_params)
         else:
             cols_sql, row_params = "m.*", params
         rows = conn.execute(sql + f"""

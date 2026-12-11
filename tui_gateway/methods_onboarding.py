@@ -3,6 +3,15 @@ from pathlib import Path
 
 from .method_ctx import HandlerRegistry, bind_module
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from . import server as _server_contract
+    from . import store_handles as _store_contract
+
+    _ok, _err, _profile_db = _server_contract._ok, _server_contract._err, _server_contract._profile_db
+    _persistence_for = _store_contract._persistence_for
+
 _registry = HandlerRegistry()
 method = _registry.method
 
@@ -18,12 +27,14 @@ def _(rid, params: dict) -> dict:
 @method("onboarding.set_run")
 def _(rid, params: dict) -> dict:
     from hermes_cli.onboarding_run import set_run
-    if not isinstance(params.get("run"), bool):
+    run = params.get("run")
+    if not isinstance(run, bool):
         return _err(rid, 4002, "onboarding.set_run requires a boolean 'run'")
+    sessionless = bool(params.get("sessionless"))
     try:
-        set_run(params["run"], mark_profile_offered=bool(params.get("mark_profile_offered")),
-                **({"step": params.get("step"), "restart": bool(params.get("restart")), "sessionless": True}
-                   if params.get("sessionless") else {}))
+        set_run(run, mark_profile_offered=bool(params.get("mark_profile_offered")),
+                step=params.get("step") if sessionless else None,
+                restart=bool(params.get("restart")) if sessionless else False, sessionless=sessionless)
     except Exception as e:
         logger.exception("onboarding.set_run failed")
         return _err(rid, 5077, str(e))

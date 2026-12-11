@@ -290,7 +290,8 @@ def bedrock_is_configured_provider() -> bool:
     from hermes_cli.fallback_config import get_fallback_chain
     from hermes_cli.providers import normalize_provider
     config = load_config_readonly() or {}
-    model_cfg = config.get("model") if isinstance(config.get("model"), dict) else {}
+    model_cfg = config.get("model")
+    model_cfg = model_cfg if isinstance(model_cfg, dict) else {}
     providers = [str(model_cfg.get("provider") or "").strip(), *(e["provider"] for e in get_fallback_chain(config))]
     return any(normalize_provider(p) == "bedrock" for p in providers if p)
 

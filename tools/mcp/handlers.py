@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from hermes_platform import declaration
+from tools import registry as _tool_registry
 from tools.registry import invalidate_check_fn_cache, tool_error
 from utils.text import strip_unicode_tags, strip_unicode_tags_deep
 from tools.context import capture_thread_callbacks, current_tool_progress
@@ -36,7 +37,8 @@ from tools.mcp.schema import (
     _render_mcp_dropped_block_notice, _render_mcp_resource_block, _strip_reserved_meta_keys,
     _truncate_mcp_text_result)
 from tools.mcp.errors import (
-    _TOOL_CALL_STATUSES, _auth_error_detail, _is_auth_error, _is_session_expired_error, _mcp_call_failed_message)
+    _TOOL_CALL_STATUSES, _auth_error_detail, _is_auth_error, _is_session_expired_error, _is_ts_session_gate_error,
+    _mcp_call_failed_message)
 from tools.mcp.errors import liveness_for
 from tools.mcp.policy import (
     RetrySafety,
@@ -240,9 +242,13 @@ def _handle_session_expired_and_retry(server_name: str, exc: BaseException, retr
         getattr(getattr(exc, "error", None), "code", None) in (404, -32601, -32603)
         and swallowed_404()
     )
-    if not _is_session_expired_error(exc) and not http_404:
+    expired = http_404 or _is_session_expired_error(exc)
+    session_gate = not expired and _is_ts_session_gate_error(exc)
+    if not (expired or session_gate):
         return None
     srv = _lookup_reconnectable_server(server_name, require_loop=True)
+    if session_gate and not (srv is not None and srv._is_http()):
+        return None
     if call_may_have_side_effects:
         reconnected = srv is not None and _loop._signal_reconnect_and_wait(
             server_name,
@@ -453,6 +459,56 @@ async def _track_inflight_rpc(server: Any, server_name: str, op: str, *, retry_s
             reasons.pop(task, None)
 
 
+# Same cap as the MCP Python SDK's own driver (mcp.client._input_required.DEFAULT_INPUT_REQUIRED_MAX_ROUNDS).
+_MAX_INPUT_REQUIRED_ROUNDS = 10
+
+
+async def _answer_input_requests(session, server_name: str, tool_name: str, requests: dict, rounds: int):
+    """Responses for one ``InputRequiredResult``, or None for a state-only round (after a short, growing
+    pause, as the SDK driver does). One request at a time: the elicitation handler holds a single caller
+    context per server. An ``ErrorData`` answer (input this client refuses or does not support) cannot
+    be sent back as an input response, so the call stops there."""
+    from mcp.client.session import ClientRequestContext  # health: allow PLC0415 -- keep mcp SDK lazy on startup
+    from mcp.types import ErrorData  # health: allow PLC0415 -- keep mcp SDK lazy on startup
+
+    if not requests:
+        await asyncio.sleep(0.05 * min(rounds, 5))
+        return None
+    logger.debug("MCP server '%s' requested input for '%s' (round %d): %s",
+                 server_name, tool_name, rounds, sorted(requests))
+    responses = {}
+    for key, request in requests.items():
+        ctx = ClientRequestContext(session=session, request_id=key, meta=getattr(request.params, "meta", None))
+        answer = await session.dispatch_input_request(ctx, request)
+        if isinstance(answer, ErrorData):
+            raise RuntimeError(f"MCP server '{server_name}' requested input for '{tool_name}' that this "
+                               f"client does not provide ({answer.message}); the server returned no result")
+        responses[key] = answer
+    return responses
+
+
+async def _call_tool_answering_input(session, server_name: str, tool_name: str, args: dict, extra: dict):
+    """``session.call_tool`` that completes SEP-2322 ``InputRequiredResult`` round-trips (MCP 2026-07-28,
+    e.g. a server asking the user to approve the call). Embedded requests run through the session's own sampling/
+    elicitation/roots callbacks (``dispatch_input_request``, the table the handshake-era server->client path
+    uses), so the user gets the same form, and ``elicitation.enabled: false`` and unattended declines hold.
+    The call is re-sent with identical arguments plus the answers and the server's opaque ``request_state``,
+    echoed unchanged and never kept past this call: a reconnect replays the call from scratch. Answers go
+    only to the server, never to the log or the model."""
+    responses, state, rounds = None, None, 0
+    while True:
+        result = await session.call_tool(tool_name, arguments=args, input_responses=responses,
+                                         request_state=state, allow_input_required=True, **extra)
+        if getattr(result, "result_type", None) != "input_required":
+            return result
+        if rounds == _MAX_INPUT_REQUIRED_ROUNDS:
+            raise RuntimeError(f"MCP server '{server_name}' still required input for '{tool_name}' after "
+                               f"{rounds} answered rounds; stopped without a result")
+        rounds += 1
+        responses = await _answer_input_requests(session, server_name, tool_name, result.input_requests or {}, rounds)
+        state = result.request_state
+
+
 async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, progress_callback=None):
     """``session.call_tool`` that fails fast when the stdio child is/gets dead: pre-call (a dead
     child must not hold the slot for the full timeout) and mid-call (race against
@@ -468,10 +524,10 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
     # A progress callback makes the SDK send ``_meta.progressToken``, the spec's opt-in for
     # ``notifications/progress``; without one the server must stay silent.
     extra = {"progress_callback": progress_callback} if progress_callback is not None else {}
-    _call_coro = server.session.call_tool(tool_name, arguments=args, **extra)
+    _call_coro = _call_tool_answering_input(server.session, server_name, tool_name, args, extra)
     _watch_children = getattr(server, "_watch_stdio_children", None)
-    if not (inspect.iscoroutinefunction(_watch_children) and asyncio.iscoroutine(_call_coro)):
-        return await _call_coro if asyncio.iscoroutine(_call_coro) else _call_coro
+    if not inspect.iscoroutinefunction(_watch_children):
+        return await _call_coro
     rpc_task = asyncio.ensure_future(_call_coro)
     watch_task = asyncio.ensure_future(_watch_children())
     try:
@@ -1006,7 +1062,6 @@ def _server_key_for_task(server) -> object:
 def _deregister_mcp_tool_all_scopes(server, tool_name: str) -> None:
     """Deregister one server tool from every profile overlay that owns it. *server* is the
     live task or a connection key."""
-    from tools.registry import registry
 
     key = server if isinstance(server, (str, tuple)) else _server_key_for_task(server)
     with _store.lock:
@@ -1014,7 +1069,7 @@ def _deregister_mcp_tool_all_scopes(server, tool_name: str) -> None:
         if not scopes:
             scopes = {_models._server_registry_scope(key)}
     for scope in scopes:
-        registry.deregister(tool_name, scope=scope)
+        _tool_registry.registry.deregister(tool_name, scope=scope)
     _forget_mcp_tool_server(tool_name)
     _restore_server_toolset_alias(key)
 
@@ -1023,27 +1078,25 @@ def _restore_server_toolset_alias(key) -> None:
     """Keep the process-global alias while any profile still owns tools of a server with this
     name — including another profile's same-named connection (the alias is per NAME; the
     registry deregister dropped it after checking only one scope)."""
-    from tools.registry import registry
 
     server_name = _key_name(key)
     with _store.lock:
         owned = [(server, set(_store.tool_scopes.get(k, ())))
                  for k, server in _store.servers.items() if _key_name(k) == server_name]
     if any(
-        registry.snapshot_registration(tool_name, scope=scope) is not None
+        _tool_registry.registry.snapshot_registration(tool_name, scope=scope) is not None
         for server, scopes in owned for scope in scopes
         for tool_name in getattr(server, "_registered_tool_names", ())
     ):
-        registry.register_toolset_alias(server_name, f"mcp-{server_name}")
+        _tool_registry.registry.register_toolset_alias(server_name, f"mcp-{server_name}")
 
 
 def _remove_server_scope(key, scope: Optional[str]) -> None:
     """Remove one profile's MCP overlay for a shared live connection."""
-    from tools.registry import registry
 
     server_name = _key_name(key)
-    for tool_name in registry.get_tool_names_for_toolset(f"mcp-{server_name}"):
-        registry.deregister(tool_name, scope=scope)
+    for tool_name in _tool_registry.registry.get_tool_names_for_toolset(f"mcp-{server_name}"):
+        _tool_registry.registry.deregister(tool_name, scope=scope)
     with _store.lock:
         scopes = set(_store.tool_scopes.get(key, ()))
         scopes.discard(scope)
@@ -1113,10 +1166,9 @@ def _select_utility_schemas(server_name: str, server: "MCPServerTask", config: d
 
 
 def _existing_tool_names() -> list[str]:
-    """Tool names for all connected servers plus lazy (cache-registered) servers, whose tools live only in the registry."""
+    """Tool names for all connected servers plus lazy (cache-registered) servers, whose tools live only in the _tool_registry.registry."""
     scope = _models._mcp_registry_scope()
     if scope is not None:
-        from tools.registry import registry
 
         with _store.lock:
             server_names = [
@@ -1130,7 +1182,7 @@ def _existing_tool_names() -> list[str]:
         return sorted({
             tool_name
             for server_name in server_names
-            for tool_name in registry.get_tool_names_for_toolset(f"mcp-{server_name}")
+            for tool_name in _tool_registry.registry.get_tool_names_for_toolset(f"mcp-{server_name}")
         })
 
     names: list[str] = []
@@ -1243,17 +1295,16 @@ def _resolve_name_collisions(name: str, candidates: list[_Candidate]) -> list[_C
 def _register_candidates(name: str, candidates: list[_Candidate], *, check_fn: Callable,
                          scope: Callable[[], Optional[str]], lazy: bool, key=None, execution_timeout=None) -> list[str]:
     """Register candidates under toolset ``mcp-{name}``; returns the names that landed. The
-    ownership pre-check is advisory (servers connect in parallel): ``registry.register()`` is
+    ownership pre-check is advisory (servers connect in parallel): ``_tool_registry.registry.register()`` is
     the atomic gate and its verdict is re-read after every call. *key* is the connection whose
     ``_server_tool_scopes`` records the registering scope (default: this scope's own)."""
-    from tools.registry import registry
     toolset_name = f"mcp-{name}"
     registered: list[str] = []
     scope_value = scope()
     if key is None:
         key = _server_key(name, scope_value, current=False)
     for c in candidates:
-        existing_toolset = registry.get_toolset_for_tool(c.registry_name)
+        existing_toolset = _tool_registry.registry.get_toolset_for_tool(c.registry_name)
         if existing_toolset and existing_toolset != toolset_name:
             if lazy:
                 if not c.is_utility:
@@ -1266,11 +1317,11 @@ def _register_candidates(name: str, candidates: list[_Candidate], *, check_fn: C
                 logger.warning("MCP server '%s': %s (→ '%s') collides with built-in tool in toolset '%s' — skipping to "
                                "preserve built-in", name, c.origin, c.registry_name, existing_toolset)
             continue
-        registry.register(
+        _tool_registry.registry.register(
             name=c.registry_name, toolset=toolset_name, schema=c.schema, handler=c.handler, check_fn=check_fn,
             is_async=False, description=c.schema.get("description") or "", scope=scope_value,
             execution_timeout=execution_timeout)
-        if registry.get_toolset_for_tool(c.registry_name) == toolset_name:
+        if _tool_registry.registry.get_toolset_for_tool(c.registry_name) == toolset_name:
             _track_mcp_tool_server(c.registry_name, name)
             if scope_value is not None:
                 with _store.lock:
@@ -1280,7 +1331,7 @@ def _register_candidates(name: str, candidates: list[_Candidate], *, check_fn: C
             logger.error("MCP server '%s': registration of %s as '%s' was rejected by the registry; "
                          "skipping provenance/count updates", name, c.origin, c.registry_name)
     if registered:
-        registry.register_toolset_alias(name, toolset_name)
+        _tool_registry.registry.register_toolset_alias(name, toolset_name)
     return registered
 
 
@@ -1557,7 +1608,6 @@ def _register_connected_into_current_scope(servers: dict) -> int:
     allowlist, and route fingerprints prevent borrowing a differently-authenticated connection.
     Missing or changed config entries remove only this profile's overlay.
     """
-    from tools.registry import registry
 
     scope = _models._mcp_registry_scope()
     if scope is None:
@@ -1614,7 +1664,7 @@ def _register_connected_into_current_scope(servers: dict) -> int:
             _store.tool_scopes.setdefault(key, set()).add(scope)
             _store.adopted_identities.setdefault(key, {})[scope] = resolved_ids.get(name)
         _record_scope_trust(name, config, scope)
-        if registry.get_tool_names_for_toolset(f"mcp-{name}"):
+        if _tool_registry.registry.get_tool_names_for_toolset(f"mcp-{name}"):
             continue
         candidates = _tool_candidates(name, server._tools, _make_tool_filter(name, config), server.tool_timeout)
         candidates += _utility_candidates(

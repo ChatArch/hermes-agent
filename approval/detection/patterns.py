@@ -12,6 +12,7 @@ import re
 import shlex
 import tempfile
 import unicodedata
+from typing import Protocol, cast
 
 from agent.file_safety import SHELL_RC_FILES
 from approval.detection import parser_budget as _parser_budget
@@ -413,12 +414,40 @@ def _hardline_fallback(command: str) -> str | None:
 
 
 def hardline_scan_incomplete(command: str) -> bool:
-    """True when the hardline scan of *command* ran out of budget before reading all of it."""
+    """True when the hardline scan of *command* ran out of budget before reading all of it, or when
+    the command may expand text as a prompt string (:func:`_may_expand_prompt_string`)."""
     complete = _parser_budget.recorded_scan(command)
     if complete is None:
         detect_hardline_command(command)
         complete = _parser_budget.recorded_scan(command)
-    return complete is False
+    return complete is False or _may_expand_prompt_string(command)
+
+
+# Bash expands `${name@P}` and, under `set -x`, PS4 as prompt strings: prompt escapes are decoded
+# (`\140` is a backtick) and, with `promptvars` on (the default), command substitution then runs, so
+# a value that reads as data (`a='\140touch marker\140'`) executes when expanded. The other
+# @-transforms (Q K k A a E u U L) do not prompt-expand: they produce a word that is not re-parsed —
+# no more hidden than a plain `$name`.
+_QUOTE_CHARS = str.maketrans("", "", "'\"\\")
+
+
+def _may_expand_prompt_string(command: str) -> bool:
+    """Whether *command* contains ``@P}`` or names PS4, wherever it appears.
+
+    Bash only accepts the operator as a literal ``@P}`` (modulo backslash-newline), so the text test
+    is exact for what runs, but where it runs is not judged: heredoc bodies, ANSI-C quoting, quotes
+    inside ``$(…)`` and carriers such as ``xargs bash -c`` or ``trap`` make a quote or comment walk
+    disagree with bash. A quoted or commented mention is flagged too. PS4 is matched as a substring
+    with quotes and backslashes removed (``export P"S4"=…`` assigns it), with no name boundary: an
+    option cluster can carry the name (``printf -vPS4``), so ``GPS4`` or ``$PS40`` prompt too. Both
+    checks also run on the ``$'…'``-decoded text, as the hardline floor reads it: a shell started
+    with ``bash -c $'${a@\\x50}'`` reads the decoded operator. Both are linear in the length."""
+    return any(_names_prompt_expansion(text) for text in (command, expand_ansi_c_quotes(command)))
+
+
+def _names_prompt_expansion(command: str) -> bool:
+    text = command.replace("\\\n", "")  # bash joins backslash-newline before it reads `${`
+    return "@P}" in text or "PS4" in text.translate(_QUOTE_CHARS)
 
 
 def _detect_hardline_command(command: str) -> tuple:
@@ -453,7 +482,11 @@ def _detect_hardline_command(command: str) -> tuple:
                     variant_lower if _contains_shell_carrier(command_variant)
                     else _mask_quoted_prose(command_variant).lower()
                 )
-            if pattern_re.search(masked_lower if quote_masked else variant_lower):
+            scan_text = variant_lower
+            if quote_masked:
+                assert masked_lower is not None
+                scan_text = masked_lower
+            if pattern_re.search(scan_text):
                 return (True, description)
     # eval code nested past _MAX_EVAL_NESTING was not inspected: fail closed like the other parser limits.
     return (True, _PARSER_LIMIT_DESCRIPTION) if capped else (False, None)
@@ -713,8 +746,6 @@ DANGEROUS_PATTERNS = [
     # Removing a container or volume is strictly more destructive than stopping it, and the canonical
     # `container` spelling and the prunes (every stopped container, unused volume/image data) are the same
     # verbs (#132483). `docker image rm`/`rmi`/`network rm` stay ungated: a pull or a recreate restores them.
-    # Descriptions must name a word `hermes approvals suggest` treats as destructive (`rm`, `delete`), or
-    # it offers the class for the permanent allowlist.
     (r'\b(?:docker|podman)\s+' + _GLOBAL_FLAGS + r'(?:rm|container\s+(?:rm|remove))\b', "docker/podman rm (container destruction)"),
     (r'\bdocker(?:-compose|\s+compose)\s+' + _GLOBAL_FLAGS + r'rm\b', "docker compose rm (container destruction)"),
     (r'\b(?:docker|podman)\s+' + _GLOBAL_FLAGS + r'volume\s+(?:rm|remove|prune)\b', "docker/podman volume rm/prune (volume data destruction)"),
@@ -857,6 +888,10 @@ DANGEROUS_PATTERNS = [
 ]
 
 
+class _CommandSearch(Protocol):
+    def search(self, text: str, /) -> re.Match[str] | None: ...
+
+
 _PIPE_REMOTE_TO_SHELL_DESCRIPTION = "pipe remote content to shell"
 _CUSTOM_MATCHERS = {
     _PIPE_REMOTE_TO_SHELL_DESCRIPTION: _PipeRemoteToShellMatcher,
@@ -864,7 +899,7 @@ _CUSTOM_MATCHERS = {
     _DEV_TCP_REDIRECT_DESCRIPTION: _DevSocketRedirectMatcher,
     _DOWNLOAD_THEN_RUN_DESCRIPTION: lambda: DownloadThenRunMatcher(_SHELL_NAMES_RE),
 }
-DANGEROUS_PATTERNS_COMPILED = [
+DANGEROUS_PATTERNS_COMPILED: list[tuple[_CommandSearch, str]] = [
     (_CUSTOM_MATCHERS[d]() if d in _CUSTOM_MATCHERS else re.compile(p, _RE_FLAGS), d)
     for p, d in DANGEROUS_PATTERNS
 ]
@@ -1763,7 +1798,7 @@ def _word_may_run_curl_or_wget(word: str) -> bool:
     return not unquoted.startswith("-") and not _ENV_ASSIGNMENT_RE.fullmatch(word) and ("$" in word or "`" in word)
 
 
-def _quoted_text_is_executed(variant: str, pattern_re: "re.Pattern[str] | _PipeRemoteToShellMatcher") -> bool:
+def _quoted_text_is_executed(variant: str, pattern_re: _CommandSearch) -> bool:
     """Whether a launcher (ssh, cmd /c, iex, a shell carrier, pwsh) at command position runs the quoted
     delete as code: the delete must sit in that launcher's own command, or be piped into a PowerShell
     reading stdin (`echo "..." | pwsh -`). A launcher word elsewhere (`echo ssh "..."`, `pwsh -v &&
@@ -1820,7 +1855,8 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
                 ):
                     yield description
             elif description == _CREDENTIAL_UPLOAD_DESCRIPTION:
-                matches = list(pattern_re.finditer(command_lower))
+                # This description is registered with the native compiled upload regex.
+                matches = list(cast(re.Pattern[str], pattern_re).finditer(command_lower))
                 owner_ranges = _upload_flag_owner_ranges(command_lower) if matches else ([], [])
                 if any(_upload_flag_owned_by_curl_or_wget(owner_ranges, match.start()) for match in matches):
                     yield description

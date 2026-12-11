@@ -23,6 +23,7 @@ from scripts.releases.versioning import (
     marker_ref, outstanding_attempts, parse_attempt_ref, parse_marker_ref,
     tag_record, version_from_tag,
 )
+from collections.abc import Sequence
 
 MAX_ATTEMPTS = 3
 CLAIM_GRACE = timedelta(hours=1)
@@ -136,7 +137,7 @@ def _workflow_runs(repository: str, run=output) -> list[dict]:
 
 def classify_runs(runs: list[dict], *, claimed_at: datetime | None = None,
                   now: datetime | None = None, has_draft: bool = False,
-                  jobs: dict[str, str | None] | None = None, waivers: list[dict] = ()) -> tuple[str, dict | None]:
+                  jobs: dict[str, str | None] | None = None, waivers: Sequence[dict] = ()) -> tuple[str, dict | None]:
     """Keep failed claims live until two failed-job retries are exhausted.
 
     Success with a draft on the attempt ref is green: the final tag moves to

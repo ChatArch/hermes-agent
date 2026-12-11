@@ -341,12 +341,20 @@ class ModalEnvironment(BaseEnvironment):
         self._sync_manager.sync(force=True)
         self.init_session()
 
+    def _require_sandbox(self):
+        sandbox = self._sandbox
+        if sandbox is None:
+            raise RuntimeError("Modal sandbox is not attached")
+        return sandbox
+
     def _exec(self, cmd: str, *, timeout: int, stdin: str | None = None, fail_label: str | None = None,
               capture: bool = False):
         """Run ``bash -c cmd`` in the sandbox. ``stdin`` is streamed in chunks; ``capture`` returns
         stdout; ``fail_label`` turns a non-zero exit into RuntimeError (with stderr unless capturing)."""
+        sandbox = self._require_sandbox()
+
         async def _run():
-            proc = await self._sandbox.exec.aio("bash", "-c", cmd)
+            proc = await sandbox.exec.aio("bash", "-c", cmd)
             if stdin is not None:
                 await _stream_stdin(proc, stdin, self._STDIN_CHUNK_SIZE)
             data = await proc.stdout.read.aio() if capture else None
@@ -385,10 +393,12 @@ class ModalEnvironment(BaseEnvironment):
         self._exec(quoted_rm_command(remote_paths), timeout=15)
 
     def _before_execute(self) -> None:
-        self._sync_manager.sync()  # rate-limited internally
+        manager = self._sync_manager
+        assert manager is not None  # construction installs sync before init_session can execute
+        manager.sync()  # rate-limited internally
 
     def _run_bash(self, cmd_string: str, *, login: bool = False, timeout: int = 120, stdin_data: str | None = None):
-        sandbox, worker = self._sandbox, self._worker
+        sandbox, worker = self._require_sandbox(), self._worker
 
         def cancel():
             worker.run_coroutine(sandbox.terminate.aio(), timeout=15)
@@ -407,7 +417,8 @@ class ModalEnvironment(BaseEnvironment):
 
     def cleanup(self):
         """Snapshot the filesystem (if persistent) then stop the sandbox."""
-        if self._sandbox is None:
+        sandbox = self._sandbox
+        if sandbox is None:
             return
         if self._sync_manager:
             logger.info("Modal: syncing files from sandbox...")
@@ -419,7 +430,7 @@ class ModalEnvironment(BaseEnvironment):
             async def _snapshot():
                 # ttl=None: the SDK default (30 days) would silently expire an idle
                 # persistent sandbox's snapshot; Hermes owns its lifetime.
-                return (await self._sandbox.snapshot_filesystem.aio(ttl=None)).object_id
+                return (await sandbox.snapshot_filesystem.aio(ttl=None)).object_id
             try:
                 snapshot_id = self._worker.run_coroutine(_snapshot(), timeout=60)
             except Exception:
@@ -431,7 +442,7 @@ class ModalEnvironment(BaseEnvironment):
                 except Exception as e:
                     logger.warning("Modal: filesystem snapshot failed: %s", e)
         try:
-            self._worker.run_coroutine(self._sandbox.terminate.aio(), timeout=15)
+            self._worker.run_coroutine(sandbox.terminate.aio(), timeout=15)
         except Exception:
             pass
         finally:

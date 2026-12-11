@@ -2,6 +2,7 @@ import { atom } from 'nanostores'
 import { useEffect } from 'react'
 import { type NavigateFunction, type NavigationType, useLocation, useNavigationType } from 'react-router'
 
+import { navigateWithFeedback } from '@/app/stable-navigate'
 import { hostHas } from '@/lib/host-capabilities'
 import { $chromiumAppWindow } from '@/lib/keybinds/app-window'
 import { isBrowserHostedDesktop } from '@/lib/platform'
@@ -79,7 +80,7 @@ export function goBack(navigate: NavigateFunction): void {
   const fallback = backFallbackRoute()
 
   if (fallback) {
-    navigate(fallback)
+    navigateWithFeedback(navigate, fallback)
   } else {
     historyBack()
   }

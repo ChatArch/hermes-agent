@@ -21,6 +21,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from terminal_backends.config import _plugin_env_flag
+
 logger = logging.getLogger(__name__)
 
 GATEWAY = "gateway"
@@ -49,7 +51,6 @@ def _terminal_backend() -> str:
 
 
 def _plugin_streams(backend: str) -> bool:
-    from terminal_backends.config import _plugin_env_flag
     return _plugin_env_flag(backend, "supports_streams") is True
 
 
@@ -91,12 +92,13 @@ def terminal_environment(*, create: bool = True) -> Optional[Any]:
     only returns an already-running one."""
     from tools import terminal_tool as tt
     task_id = tt._resolve_container_task_id(None)
+    backends = tt._planned_backends(None)
     with tt._env_lock:
-        env = tt._lookup_active_env(task_id, None)
+        env = tt._lookup_active_env(task_id, None, backends)
     if env is not None or not create:
         return env
     # Acquire through the same planner the terminal tool uses so the container carries the same mounts,
     # limits and identity label; a trivial command warms it.
     tt.terminal_tool("true", task_id=None)
     with tt._env_lock:
-        return tt._lookup_active_env(task_id, None)
+        return tt._lookup_active_env(task_id, None, backends)

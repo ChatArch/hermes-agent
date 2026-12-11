@@ -591,14 +591,15 @@ def test_an_empty_head_answer_keeps_the_marker(tmp_path, monkeypatch, capsys):
     stub = tmp_path / "silent-git"
     stub.write_text("", encoding="utf-8")
     monkeypatch.setattr(er, "_git_executable", lambda recorded="": str(stub))
-    real_run = subprocess.run
+    from hermes_cli import update_custody
+    real_run = update_custody.run_git
 
-    def silent(argv, *args, **kwargs):  # every git call "succeeds" with no output
-        if argv and argv[0] == str(stub):
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        return real_run(argv, *args, **kwargs)
+    def silent(git_cmd, args, **kwargs):  # every git call "succeeds" with no output
+        if git_cmd and git_cmd[0] == str(stub):
+            return subprocess.CompletedProcess([*git_cmd, *args], 0, "", "")
+        return real_run(git_cmd, args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", silent)
+    monkeypatch.setattr(update_custody, "run_git", silent)
     assert er.restore_interrupted_pull(root) is False
     assert marker.exists(), "an empty `rev-parse HEAD` deleted the marker over a torn tree"
     assert "Could not read HEAD" in capsys.readouterr().err
@@ -960,3 +961,12 @@ def test_a_gone_target_retires_its_marker_only_over_a_clean_pre_tree(tmp_path, t
     assert marker.exists() is torn
     if torn:
         assert (root / "module.py").read_text(encoding="utf-8") == "def broken(:\n"  # never guessed back
+
+
+def test_live_test_checkout_is_refused_before_probing_update_state(monkeypatch):
+    def marker_must_not_be_probed(_root):
+        raise AssertionError("test bootstrap must not read the operator update state")
+
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "live-checkout-probe")
+    monkeypatch.setattr(er, "interrupted_pull_marker", marker_must_not_be_probed)
+    assert er.restore_interrupted_pull(Path(er.__file__).resolve().parent.parent) is False

@@ -4,10 +4,30 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import NotRequired, TypedDict
 
 import tempfile
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import threading
+
+class ModelSpec(TypedDict):
+    context_length: int
+    reasoning_format: NotRequired[str]
+
+
+class WireControl(TypedDict):
+    model: str
+    kwargs: dict[str, object]
+
+
+class WireRow(WireControl):
+    provider: str
+    declared_format: str | None
+    profile: str | None
+    agent_has_custom_models: bool
+    configured_context_length: int | None
+    supports_reasoning_extra_body: bool
+
 
 REPO = Path(sys.argv[1]).resolve()
 arm = sys.argv[2]
@@ -71,7 +91,7 @@ assert Path(os.environ["HERMES_HOME"]).is_relative_to(Path(os.environ["HOME"]))
 assert not any(k for k in os.environ if "API_KEY" in k or "TOKEN" in k or "SECRET" in k)
 
 base_url = f"http://127.0.0.1:{server.server_port}/v1"
-models = {
+models: dict[str, ModelSpec] = {
     "my-vllm-model": {"context_length": 204800, "reasoning_format": "vllm"},
     "glm-5.3": {"context_length": 180000, "reasoning_format": "zai"},
     "no-reasoning-model": {"context_length": 131072, "reasoning_format": "none"},
@@ -100,7 +120,7 @@ from hermes_cli.config_providers import get_custom_provider_context_length
 from agent.transports.chat_completions import ChatCompletionsTransport
 
 loaded = get_compatible_custom_providers(load_config())
-rows = []
+rows: list[WireRow] = []
 for provider in ["custom:my-gateway", "custom"]:
     for model, model_spec in models.items():
         agent = AIAgent(
@@ -139,7 +159,7 @@ for provider in ["custom:my-gateway", "custom"]:
 # Direct profile-path controls: even passing custom_providers to the transport
 # cannot activate the proposed key; the shipped code has no such consumer.
 transport = ChatCompletionsTransport()
-profile_controls = []
+profile_controls: list[WireControl] = []
 for model in models:
     kwargs = transport.build_kwargs(
         model=model,

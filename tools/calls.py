@@ -15,13 +15,16 @@ from contextvars import ContextVar
 from dataclasses import asdict
 from typing import Any, Optional
 
-from tools import context as tool_context, schemas
+from agent import plugin_session_fork
+from hermes_cli import middleware
+from tools import connectors, context as tool_context, deferral as _deferral, schemas
 from tools.arg_coercion import coerce_tool_args
 from tools.context import CallIds
 from tools.registry import registry, tool_error
 from tools.results import _sanitize_tool_error
 from tools.todo_tool import TODO_LEGACY_ALIASES, TODO_SCHEMA
 from tools.toolsets import _select_tool_names
+from tools.user_device.dispatch import device_dispatch
 
 
 def _legacy_parked_mcp_tool_selected(
@@ -92,6 +95,23 @@ def _tool_result_observer_fields(tool_name: str, result: Any) -> tuple[str, Opti
     return "ok", None, None
 
 
+def _emit_on_tool_start_hook(
+    *, function_name: str, function_args: dict[str, Any], ids: CallIds,
+    middleware_trace: Optional[list[dict[str, Any]]] = None,
+) -> None:
+    """Emit the non-blocking ``on_tool_start`` observer hook right after authorization (fail-open)."""
+    try:
+        from hermes_cli.lifecycle import has_hook, invoke_hook  # health: allow PLC0415 -- keep hermes_cli.lifecycle lazy, matching _emit_post_tool_call_hook
+        if not has_hook("on_tool_start"):
+            return
+        invoke_hook(
+            "on_tool_start", tool_name=function_name, args=function_args,
+            **ids.hook_kwargs(), middleware_trace=list(middleware_trace or []),
+        )
+    except Exception as _hook_err:  # health: allow BLE001 -- fail-open observer must never block tool execution
+        logger.debug("on_tool_start hook error: %s", _hook_err)
+
+
 def _emit_post_tool_call_hook(
     *, function_name: str, function_args: dict[str, Any], result: Any,
     task_id: Optional[str] = None, session_id: Optional[str] = None, tool_call_id: Optional[str] = None,
@@ -126,8 +146,7 @@ def _execute_code_tool_names(enabled_tools: list[str], enabled_toolsets: Optiona
     description is built before Tool Search deferral, so it already lists them (#161857)."""
     if "tool_call" not in enabled_tools:
         return enabled_tools
-    from tools import deferral as ts
-    reachable = ts.scoped_deferrable_names(schemas.get_tool_definitions(
+    reachable = _deferral.scoped_deferrable_names(schemas.get_tool_definitions(
         enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
         quiet_mode=True, skip_tool_search_assembly=True) or [])
     return sorted(set(enabled_tools) | reachable)
@@ -259,7 +278,8 @@ def _pre_dispatch_guards(function_name: str, function_args: dict[str, Any], skip
     # via ContextVar only for ACP sessions, so CLI/gateway paths are unaffected.
     try:
         from acp_adapter.edit_approval import maybe_require_edit_approval
-        edit_block_message = maybe_require_edit_approval(function_name, function_args)
+        # The same task key the file tool resolves its backend by (``task_id or "default"``).
+        edit_block_message = maybe_require_edit_approval(function_name, function_args, ids.task_id or "default")
         if edit_block_message is not None:
             return function_args, (edit_block_message, "edit_approval_denied", None)
     except Exception as _edit_approval_err:
@@ -303,16 +323,14 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
         dispatch_kwargs["enabled_tools"] = enabled_tools if enabled_tools is not None else schemas._last_resolved_tool_names
     else:
         dispatch_kwargs["user_task"] = user_task
-    from agent.plugin_session_fork import current_turn_origin
-    if (turn_origin := current_turn_origin()) is not None:
+    if (turn_origin := plugin_session_fork.current_turn_origin()) is not None:
         # Only inside a plugin session fork ("plugin_fork:<plugin id>"), so a plugin's tool can
         # refuse calls the live agent makes; live-turn handlers see no new kwarg.
         dispatch_kwargs["turn_origin"] = turn_origin
 
     def _dispatch(next_args: dict[str, Any]) -> Any:
-        from tools.connectors import dispatch_connector_call, is_connector_name
-        if is_connector_name(function_name):
-            return dispatch_connector_call(function_name, next_args, ids.tool_call_id, ids.turn_id, ids.task_id)
+        if connectors.is_connector_name(function_name):
+            return connectors.dispatch_connector_call(function_name, next_args, ids.tool_call_id, ids.turn_id, ids.task_id)
         if registry.get_entry(function_name) is None and function_name.startswith("mcp__"):
             from tools.mcp.manager import lookup_parked_mcp_tool, try_revive_parked_tool  # health: allow PLC0415 -- keep MCP runtime lazy on non-MCP calls
             if parked_server := lookup_parked_mcp_tool(function_name):
@@ -330,14 +348,15 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
             if probe_err := ts.validate_deferred_call_args(function_name, next_args):
                 return probe_err
             next_args = coerce_tool_args(function_name, next_args)
-        return registry.dispatch(function_name, next_args, **dispatch_kwargs)
+        # ``device="user"`` runs the same handler on the user's computer (tools/user_device).
+        return device_dispatch(function_name, next_args, dispatch_kwargs, ids.tool_call_id,
+                               lambda args, kwargs: registry.dispatch(function_name, args, **kwargs))
 
     with _approval_observability(ids):
         if skip_tool_execution_middleware:
             return _dispatch(function_args)
-        from hermes_cli.middleware import run_tool_execution_middleware
-        return run_tool_execution_middleware(function_name, function_args, _dispatch, original_args=original_args,
-                                             **ids.hook_kwargs())
+        return middleware.run_tool_execution_middleware(
+            function_name, function_args, _dispatch, original_args=original_args, **ids.hook_kwargs())
 
 
 def _apply_transform_tool_result_hook(function_name: str, function_args: dict[str, Any], result: Any, duration_ms: int,
@@ -402,6 +421,9 @@ def handle_function_call(
     # Tool Search bridge: tool_search / tool_describe are catalog reads handled
     # inline; tool_call is unwrapped so every downstream hook (pre/post, edit
     # approval, guardrails) sees the real tool name, never the bridge.
+    if function_name in {"tool_search", "tool_describe"}:
+        _emit_on_tool_start_hook(function_name=function_name, function_args=function_args, ids=ids,
+                                 middleware_trace=trace)
     bridged = _dispatch_bridge_tool(function_name, function_args, enabled_toolsets, disabled_toolsets, ids)
     if bridged is not None:
         result, underlying = bridged
@@ -450,6 +472,10 @@ def handle_function_call(
         if blocked is not None:
             result, error_type, error_message = blocked
             return _emit(result, status="blocked", error_type=error_type, error_message=error_message)
+        # Always emit on_tool_start here after _pre_dispatch_guards approves (including ACP edit approval);
+        # outer executors skip their own emit for calls routed through handle_function_call.
+        _emit_on_tool_start_hook(function_name=function_name, function_args=function_args, ids=ids,
+                                 middleware_trace=trace)
 
         # Any non-read/search tool resets the consecutive-read-loop counter.
         if function_name not in _READ_SEARCH_TOOLS:

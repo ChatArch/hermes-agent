@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Mapping
 from urllib.parse import unquote, urlsplit
 
 from hermes_cli.update_channel import STABLE_TAG_RE
@@ -859,7 +859,7 @@ def read_admitted_candidate(tag: str, commit: str, public_base: str, digest: str
     return manifest
 
 
-def summary(text: str, env: dict) -> None:
+def summary(text: str, env: Mapping[str, str]) -> None:
     with Path(env["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as file:
         file.write(text + "\n")
 
@@ -1035,15 +1035,14 @@ def transitions(env: dict) -> None:
     emit({**matrices, "baseline": "published"}, env)
 
 
-# The candidate manifest is written after the smokes (decision 23): the smoke
-# results it records are the candidate calls' own workflow results — each
-# call's stable-phase-result only succeeds when its selected groups' smokes
-# did, so a failed smoke leaves no accepted manifest behind. The Windows MSIX
-# smokes run in the bundle call, beside assembly, not after each per-arch build.
+# The candidate manifest is written after the smokes (decision 23): each native
+# smoke runs as its own top-level desktop-bundle-smoke.yml call in parallel with
+# bundle assembly and upgrade acceptance, so a failed smoke leaves no accepted
+# manifest behind without blocking downstream transitions on smoke latency.
 SMOKE_CALLS = {
-    "smoke-darwin-arm64": "candidates-darwin-arm64",
-    "smoke-win32-arm64": "candidates-win32-bundle",
-    "smoke-win32-x64": "candidates-win32-bundle",
+    "smoke-darwin-arm64": "smoke-darwin-arm64",
+    "smoke-win32-arm64": "smoke-win32-arm64",
+    "smoke-win32-x64": "smoke-win32-x64",
 }
 CANDIDATE_HANDOFFS = ("win32-x64", "win32-arm64", "darwin-arm64",
                       "termux", "windows-universal")
@@ -1274,7 +1273,7 @@ def complete(env: dict) -> None:
     require_targets_match_claim(candidate, claim["lanes"])
 
 
-def gate(required: list[str], env: dict, run=output) -> None:
+def gate(required: list[str], env: Mapping[str, str], run=output) -> None:
     """The gate job: every required job's result as the claim's lanes expect.
 
     When a waivable test job is red, a stable release's gate reads the waivers recorded on
@@ -1303,7 +1302,7 @@ def gate(required: list[str], env: dict, run=output) -> None:
 
 def main(argv: list[str] | None = None, env: dict | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
-    env = os.environ if env is None else env
+    env = dict(os.environ) if env is None else env
     if argv and argv[0] == "gate":
         gate(argv[1:], env)
         return

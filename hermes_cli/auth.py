@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Literal, Optional, Tuple, overload
+from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, Iterable, List, Literal, Optional, Tuple, overload
 from urllib.parse import urlparse
 
 from agent.auxiliary_unavailable import no_provider_message_for_profile
@@ -75,11 +75,11 @@ from hermes_cli.auth_minimax import (
     _refresh_minimax_oauth_state, build_minimax_oauth_token_provider,
     resolve_minimax_oauth_runtime_credentials)
 from hermes_cli.auth_xai import (
-    _login_xai_oauth, _read_xai_oauth_tokens, _refresh_xai_oauth_tokens, _save_xai_oauth_tokens,
-    _write_through_xai_oauth_to_global_root, _xai_access_token_is_expiring,
+    XAI_GROK_PROXY_REQUIRED_HEADERS, _login_xai_oauth, _read_xai_oauth_tokens, _refresh_xai_oauth_tokens,
+    _save_xai_oauth_tokens, _write_through_xai_oauth_to_global_root, _xai_access_token_is_expiring,
     _xai_oauth_device_code_login, _xai_oauth_discovery, _xai_oauth_poll_device_token,
-    _xai_oauth_request_device_code, _xai_proactive_refresh_skew_seconds,
-    _xai_validate_inference_base_url, refresh_xai_oauth_pure, resolve_xai_oauth_runtime_credentials)
+    _xai_oauth_request_device_code, _xai_proactive_refresh_skew_seconds, _xai_validate_inference_base_url,
+    apply_xai_grok_proxy_headers, refresh_xai_oauth_pure, resolve_xai_oauth_runtime_credentials, xai_grok_proxy_headers_for)
 from hermes_cli.auth_codex import (
     _codex_access_token_is_expiring, _codex_device_code_login, _codex_http_client,
     _codex_pool_rate_limit_status, _codex_quota_probe_cache, _codex_usage_probe_url,
@@ -258,6 +258,9 @@ from hermes_cli.config import (
 from hermes_cli.auth_plugin_providers import (
     canonical_registry_rows as _canonical_registry_rows, get_plugin_oauth_auth_status, pool_is_per_profile,
     registry_lookup as _registry_lookup, sync_plugin_provider_registry)
+
+if TYPE_CHECKING:
+    from agent.credential_pool_selection import TokenBases
 
 PROVIDER_REGISTRY.sync_before_first_read()  # not at import: listing providers reads config
 
@@ -666,7 +669,7 @@ def _file_lock(
                 except (OSError, PermissionError):
                     pass
             lock_file = stack.enter_context(open_lock_file(lock_path, "r+" if msvcrt else "a+"))
-            deadline = time.monotonic() + max(1.0, timeout_seconds)
+            deadline = time.monotonic() + (0.0 if timeout_seconds <= 0 else max(1.0, timeout_seconds))
             while True:
                 try:
                     _kernel_lock(lock_file, True)
@@ -968,7 +971,7 @@ def _credential_token_pair(row: Any) -> tuple[Any, Any]:
     return row.get("access_token"), row.get("refresh_token")
 
 
-def _token_pairs_by_id(rows: Iterable[Any]) -> dict[str, tuple[Any, Any]]:
+def _token_pairs_by_id(rows: Iterable[Any]) -> TokenBases:
     """Token-generation base per row id, INCLUDING ``(None, None)`` for token-less rows.
 
     A blank base is a known generation ("no pair when we last looked"), so a peer that

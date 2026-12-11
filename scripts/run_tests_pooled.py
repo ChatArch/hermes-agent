@@ -255,6 +255,9 @@ def _run_one_batch(
     env["PYTEST_DEBUG_TEMPROOT"] = temproot
     env["TMPDIR"] = temproot
     env["HERMES_TEST_POOLED_REPORT"] = str(report_file)
+    # The runner's own knob: tests never see it (start_pytest drops it per file too),
+    # or a test driving run_tests_launch in-process starts a real fork server.
+    env.pop("HERMES_TEST_FORKSERVER", None)
     if shuffle_seed:
         env["HERMES_TEST_SHUFFLE_SEED"] = shuffle_seed
     else:
@@ -498,7 +501,7 @@ def execute_pooled_work(
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futs: list[tuple[list[Path], Future[list[FileOutcome]]]] = []
         for _, kind, payload, targets in work:
-            fut = pool.submit(_exec_isolated if kind == "iso" else _exec_batch, payload)
+            fut = pool.submit(_exec_isolated, payload) if kind == "iso" else pool.submit(_exec_batch, payload)
             fut.add_done_callback(lambda f, t=targets: _on_done(t, f))
             futs.append((targets, fut))
         for _, fut in futs:

@@ -11,7 +11,19 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Optional
+from importlib import import_module
+from typing import Optional, Protocol, cast
+
+class _ParsedPattern(Protocol):
+    def getwidth(self) -> tuple[int, int]: ...
+
+
+class _RegexParser(Protocol):
+    def parse(self, text: str) -> _ParsedPattern: ...
+
+
+_REGEX_PARSER = cast(_RegexParser, import_module("re._parser"))
+
 
 # Hard cap on scanned text: scanners are advisory, so bound worst-case runtime.
 # The whole input is still scanned — just in bounded chunks of this size — so a
@@ -175,7 +187,7 @@ def _compile() -> dict[str, list[tuple[re.Pattern, str]]]:
     for pattern, pid, scope in _PATTERNS:
         if scope not in _SCOPE_SETS:
             raise ValueError(f"threat_patterns: unknown scope {scope!r} for pattern {pid!r}")
-        if (width := re._parser.parse(pattern).getwidth()[1]) > _CHUNK_OVERLAP:
+        if (width := _REGEX_PARSER.parse(pattern).getwidth()[1]) > _CHUNK_OVERLAP:
             raise ValueError(f"threat_patterns: pattern {pid!r} can match {width} chars, "
                              f"wider than the {_CHUNK_OVERLAP}-char chunk overlap")
         for s in _SCOPE_SETS[scope]:

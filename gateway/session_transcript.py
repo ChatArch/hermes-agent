@@ -12,7 +12,9 @@ import time
 from agent.turn_context import extract_api_content_sidecar
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+
 if TYPE_CHECKING:
+    from persistence_assembly import Persistence
     from gateway.session import SessionEntry
 
 # Log-record parity with the origin module.
@@ -97,6 +99,10 @@ class SessionTranscriptMixin:
     """SessionStore transcript I/O: SQLite append with a per-session retry queue,
     compression-reroute following, FTS corruption recovery, rewrite/rewind/load."""
 
+    if TYPE_CHECKING:
+        def _persistence_for_key(self, session_key: Optional[str]) -> Any: ...
+        def _persistence_for_session_id(self, session_id: Optional[str]) -> Optional[Persistence]: ...
+
     _MAX_PENDING_PER_SESSION = 200  # in-memory pending messages per session (DB broken)
     # Cooldown between FTS5 rebuild attempts (see _rebuild_fts_once); avoids permanently
     # disabling recovery after one failed attempt while still avoiding a rebuild storm against
@@ -107,10 +113,15 @@ class SessionTranscriptMixin:
     # no longer a transient blip and needs operator attention.
     _TRANSCRIPT_APPEND_FAILURE_ESCALATION_THRESHOLD = 3
 
-    def _compression_tip_for_session_id(self, session_id: Optional[str]) -> Optional[str]:
+    def _compression_tip_for_session_id(
+        self, session_id: Optional[str], *, session_key: Optional[str] = None,
+    ) -> Optional[str]:
         """Latest compression continuation for *session_id* (heals a mapping left pointing at a
         compressed parent by a restart or failed send)."""
-        store = self._persistence_for_session_id(session_id) if session_id else None
+        store = (
+            self._persistence_for_key(session_key)
+            if session_key else self._persistence_for_session_id(session_id)
+        ) if session_id else None
         if store is None:
             return session_id
         try:
@@ -231,7 +242,7 @@ class SessionTranscriptMixin:
         store."""
         owner = self._persistence_for_session_id(session_id)
         tip = owner.lineage.tip(session_id) if owner is not None else None
-        if tip and tip != session_id:
+        if owner is not None and tip and tip != session_id:
             tip_row = owner.sessions.get(tip)
             if tip_row is not None and tip_row.ended_at is None:
                 return str(tip)
@@ -621,6 +632,7 @@ class SessionTranscriptMixin:
         try:
             current = self._follow_reroutes(session_id)
             store = self._persistence_for_session_id(current)
+            assert store is not None, "session storage unavailable"
             current = store.lineage.tip(current) or current
             seen = set()
             while current and current not in seen:
@@ -659,11 +671,13 @@ class SessionTranscriptMixin:
         with contextlib.suppress(Exception):
             # Durable successor survives restart; the reroute map doesn't.
             store = self._persistence_for_session_id(session_id)
+            assert store is not None, "session storage unavailable"
             session_id = store.lineage.tip(session_id) or session_id
         try:
             from persistence.conversation.messages import ConversationRequest
             # repair_alternation: this feeds LIVE REPLAY; heal a durable user;user wedge once here.
             store = self._persistence_for_session_id(session_id)
+            assert store is not None, "session storage unavailable"
             return [m.as_openai_message() for m in store.messages.read_conversation(
                 session_id, ConversationRequest(repair_alternation=True))]
         except Exception as e:

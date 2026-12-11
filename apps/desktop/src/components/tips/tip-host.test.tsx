@@ -44,24 +44,24 @@ const aSecond = () => act(() => vi.advanceTimersByTime(1_000))
 
 // A menu, a dialog or a toast over the anchor is not the anchor going away: the tip steps back while
 // it is covered and returns, instead of being spent on a moment the user never saw it in.
-it('steps back while its anchor is covered and returns when it is not', () => {
+it('steps back while its anchor is covered and returns when it is not', async () => {
   const view = mount()
   expect(screen.getByRole('note').textContent).toBe('Models')
 
   // A Radix layer opens: the app root is aria-hidden and the layer is what a point on the pill hits.
   view.container.setAttribute('aria-hidden', 'true')
   onTop = () => window.document.body
-  aSecond()
+  await aSecond()
   expect(screen.queryByRole('note')).toBeNull()
   expect($activeTip.get()).not.toBeNull()
 
   view.container.removeAttribute('aria-hidden')
   onTop = () => screen.getByRole('button', { name: 'Model' })
-  aSecond()
+  await aSecond()
   expect(screen.getByRole('note').textContent).toBe('Models')
 })
 
-it('ends when its anchor leaves the page', () => {
+it('ends when its anchor leaves the page', async () => {
   const view = mount()
 
   view.rerender(
@@ -69,16 +69,16 @@ it('ends when its anchor leaves the page', () => {
       <TipHost />
     </main>
   )
-  aSecond()
+  await aSecond()
 
   expect($activeTip.get()).toBeNull()
 })
 
-it('ends when its anchor is in a pane that is no longer the shown one', () => {
+it('ends when its anchor is in a pane that is no longer the shown one', async () => {
   const view = mount()
 
   view.container.querySelector('main')!.setAttribute('data-pane-hidden', '')
-  aSecond()
+  await aSecond()
 
   expect($activeTip.get()).toBeNull()
 })

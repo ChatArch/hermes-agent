@@ -105,7 +105,9 @@ class DownloadThenRunMatcher:
     def _syntax_check_only(self, run: re.Match) -> bool:
         flag = self._check_flags.get((run.group("tool") or "").lower())
         flags = run.group("flags").split() if flag and run.group("flags") else ()
-        return bool(flags) and all(re.fullmatch(flag, f) for f in flags)
+        if flag is None or not flags:
+            return False
+        return all(re.fullmatch(flag, f) for f in flags)
 
     def _split_args(self, tool: str, words: list[str]) -> tuple[list[str], list[str]]:
         """(options, words from the operand on): option values are not operands."""
@@ -120,12 +122,16 @@ class DownloadThenRunMatcher:
 
     def _check_only(self, tool: str, flags: list[str]) -> bool:
         check = self._check_flags.get(tool)
-        return bool(check and flags) and all(re.fullmatch(check, f) for f in flags)
+        if check is None or not flags:
+            return False
+        return all(re.fullmatch(check, f) for f in flags)
 
     def _operand_ran(self, run: re.Match, text: str, targets: dict[str, int]) -> bool:
         """`bash -o pipefail job.sh`, `powershell -ExecutionPolicy Bypass -File .\\j.ps1`: the real operand."""
         tool = run.group("tool").lower()
-        args = _ARGS_RE.match(text, run.end("prog")).group()
+        match = _ARGS_RE.match(text, run.end("prog"))
+        assert match is not None  # the argument pattern accepts an empty suffix
+        args = match.group()
         flags, rest = self._split_args(tool, _REDIRECT_RE.sub(" ", args).split())
         operand = rest[0] if rest else (stdin.group(1) if (stdin := _STDIN_RE.search(args)) else None)
         if operand is None or self._check_only(tool, flags):
@@ -177,6 +183,7 @@ class DownloadThenRunMatcher:
             if written and self._runs_content(read):
                 return read
         for read in _PS_READ_RUN_RE.finditer(text, min(targets.values())):
+            assert read.lastgroup is not None  # every alternative names its operand
             if read.start() >= targets.get(_base(read.group(read.lastgroup).replace("\\", "/")), len(text)):
                 return read
         return None

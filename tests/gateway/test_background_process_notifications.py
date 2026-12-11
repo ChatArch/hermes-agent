@@ -18,7 +18,7 @@ import pytest
 
 from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner, _parse_session_key
-from gateway.run_notifications import INTERNAL_NOTIFICATION_FOOTER
+from gateway.run_notifications_ownership import INTERNAL_NOTIFICATION_FOOTER
 
 
 # ---------------------------------------------------------------------------

@@ -13,6 +13,7 @@ import {
 } from '@/store/layout'
 import { $sessions } from '@/store/session'
 import type { SessionDotState } from '@/store/session-dot-state'
+import { resetSidebarMessagingStateForTests } from '@/store/sidebar-messaging'
 import { stubMenuDomApis } from '@/test/jsdom'
 import { makeSessionInfo } from '@/test/session-info'
 
@@ -22,11 +23,13 @@ import { filterPortalSessions, sortPortalSessions } from './portal-session-filte
 beforeEach(() => {
   stubMenuDomApis()
   $sessions.set([])
+  resetSidebarMessagingStateForTests()
   resetPortalSidebarFilters()
 })
 
 afterEach(() => {
   cleanup()
+  resetSidebarMessagingStateForTests()
   resetPortalSidebarFilters()
 })
 
@@ -105,7 +108,7 @@ describe('PortalFilterMenu & PortalActiveFilterBar (HADESK-247)', () => {
     expect($sidebarStatusFilter.get()).toEqual(['unread'])
 
     fireEvent.click(await screen.findByRole('menuitemcheckbox', { name: en.sidebar.filter.archived }))
-    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
+    fireEvent.keyDown(window.document.activeElement ?? window.document.body, { key: 'Escape' })
     expect(toggle.getAttribute('data-active')).toBe('true')
     const bar = screen.getByRole('status')
     expect(bar.textContent).toContain(en.sidebar.filter.archived)

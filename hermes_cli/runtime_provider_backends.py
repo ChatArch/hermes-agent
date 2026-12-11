@@ -10,6 +10,7 @@ import re
 from typing import Any, Dict, Optional
 
 from agent.azure_identity_adapter import is_token_provider
+from agent.custom_entry_pool import bare_custom_withheld
 from agent.secret_scope import get_secret_str
 from hermes_constants import OPENROUTER_BASE_URL
 from utils import base_url_host_matches, base_url_hostname, base_url_origin
@@ -148,13 +149,13 @@ def _resolve_openrouter_runtime(
     # provider: openrouter) still count as OpenRouter for key selection — otherwise the mirror's host
     # fails the openrouter.ai match and the generic custom-endpoint branch never selects
     # OPENROUTER_API_KEY for it (#10622).
-    is_openrouter_context = is_openrouter_url or (
+    is_openrouter_context = bool(is_openrouter_url or (
         requested_norm == "openrouter" and (
             (use_config_base_url and cfg_provider == "openrouter" and base_url == cfg_base_url.strip().rstrip("/"))
             or ((env_openrouter_base_url or base_url == env_openrouter_base_url)
                 and base_url == (env_openrouter_base_url or "").rstrip("/"))
         )
-    )
+    ))
     # A ``providers:`` entry that owns the resolved URL and declares a credential supplies it: on a bare
     # ``custom`` route, and on an OpenRouter mirror off openrouter.ai (the built-in key is another account's).
     from hermes_cli.runtime_provider_custom import (_model_cfg_key_env_for, _owning_entry_credential,
@@ -178,7 +179,13 @@ def _resolve_openrouter_runtime(
             openai_key_ok = bool(openai_origin[1]) and openai_origin == base_url_origin(base_url)
         else:
             openai_key_ok = not is_openrouter_url or rp.looks_like_openrouter_key(openai_key)
-        candidates = [explicit_api_key]
+        # A bare ``custom`` block on a trusted openrouter.ai ``model.base_url`` whose same-URL entries are
+        # other accounts gets no pool from them: it sends the key declared beside it (an unexpanded
+        # ``${VAR}`` is none). Otherwise the env keys keep their documented precedence.
+        own_block = requested_norm == "custom" and use_config_base_url and base_url == cfg_base_url.strip().rstrip("/") \
+            and bare_custom_withheld(base_url, rp._FROZEN_RUNTIME_CONFIG.get())
+        candidates = [explicit_api_key, *((cfg_api_key if "${" not in cfg_api_key else "",
+                                          _model_cfg_key_env_for(model_cfg, base_url)) if own_block else ())]
         if not declared:  # an owning entry's declared credential replaces the implicit env keys
             candidates += [get_env_value_prefer_dotenv("OPENROUTER_API_KEY"), openai_key if openai_key_ok else ""]
     else:

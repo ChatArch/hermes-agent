@@ -584,7 +584,9 @@ def check_host_tools_refused(provider: RecordingSandboxProvider, a: Scope, b: Sc
                 assert "not available to a hosted agent" in json.dumps(result), f"{name} was not refused: {result}"
         assert not reached, f"a refused tool's handler ran: {reached}"
         for name in names:  # a local call carries its required arguments, or it is refused before the handler
-            required = (registry.get_entry(name).schema.get("parameters") or {}).get("required") or ()
+            entry = registry.get_entry(name)
+            assert entry is not None
+            required = (entry.schema.get("parameters") or {}).get("required") or ()
             call_tool(name, {key: "x" for key in required}, task_id="t")
         assert sorted(reached) == sorted(names), "a local call no longer reaches its handler"
     finally:

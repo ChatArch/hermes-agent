@@ -10,6 +10,13 @@ import logging
 from hermes_cli.profiles_cache import yaml_scalar_to_json as _yaml_scalar_to_json
 from .method_ctx import HandlerRegistry, bind_module
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from . import server as _server_contract
+
+    _err = _server_contract._err
+
 _registry = HandlerRegistry()
 method = _registry.method
 
@@ -552,7 +559,8 @@ def _profile_group_selection_context(profile_dir, target_model):
     """The largest measured context among this profile's affected group members. The store is read through a
     reader's handle, which ``persisted_anchor_tokens`` does not read through, so the anchor read here is applied
     the way that helper applies it."""
-    from agent.usage_anchor import USAGE_ANCHOR_MODEL_CONFIG_KEY, _serialize, anchored_context_tokens
+    from agent.usage_anchor import _serialize, anchored_context_tokens
+    from persistence.workers.vocabulary import USAGE_ANCHOR_MODEL_CONFIG_KEY
     from hermes_cli.model_selection_guards import SelectionContext
     from persistence.conversation.sessions import SessionQuery, SessionWindow
     from persistence_assembly import open_persistence_reader, profile_scope, store_exists

@@ -8,12 +8,14 @@ import { recordFreePlanLimitShown, recordFreePlanPlansClick } from '@/lib/free-p
 import { pageStorage } from '@/test/page-storage'
 
 import {
+  appearanceModeState,
   bindDesktopMetrics,
   captureDesktopMetricsGate,
   closeOnboardingStep,
   completeFlow,
   configPatchKeys,
   DESKTOP_METRICS_STATE_KEY,
+  interfaceModeState,
   noteAreaClosed,
   noteBackendDrop,
   noteBackendExited,
@@ -100,14 +102,14 @@ afterEach(() => {
   delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
 })
 
-function exerciseEverything() {
+async function exerciseEverything() {
   recordFeatureUse('terminal_pane')
   trackArea('file_pane', true)
   trackArea('file_pane', false)
-  recordFriction('error_toast', 'timeout')
+  await recordFriction('error_toast', 'timeout')
   recordFreePlanLimitShown({ code: 'free_plan_limit', layer: 'provider', retryable: true })
   recordFreePlanPlansClick()
-  recordFriction('slow_frame', '250ms_to_1s')
+  await recordFriction('slow_frame', '250ms_to_1s')
   recordOnboarding('provider_setup', 'reached')
   recordAction('composer.send', 'click')
   recordAction('composer.send', 'click')
@@ -134,7 +136,7 @@ describe('consent gate', () => {
 
     await setMetricsGate(captureDesktopMetricsGate, 'off')
     bindDesktopMetrics(request)
-    exerciseEverything()
+    await exerciseEverything()
     vi.setSystemTime(DAY2)
     tickDesktopMetrics()
     await flush()
@@ -149,7 +151,7 @@ describe('consent gate', () => {
     const { calls, request } = requester()
 
     bindDesktopMetrics(request)
-    exerciseEverything()
+    await exerciseEverything()
     await flush()
 
     expect(calls).toEqual([])
@@ -207,6 +209,61 @@ describe('feature use', () => {
   })
 })
 
+describe('appearance and interface mode footprints', () => {
+  it('buckets the color mode and the shell mode onto closed daily areas', () => {
+    expect(appearanceModeState('system')).toBe('appearance_mode_auto')
+    expect(appearanceModeState('light')).toBe('appearance_mode_light')
+    expect(appearanceModeState('dark')).toBe('appearance_mode_dark')
+    expect(interfaceModeState('simple')).toBe('interface_mode_simple')
+    expect(interfaceModeState('advanced')).toBe('interface_mode_advanced')
+  })
+
+  it('reports each active state once per UTC day, however often the window samples it', async () => {
+    const { calls, request } = requester()
+
+    await setMetricsGate(captureDesktopMetricsGate, 'on')
+    bindDesktopMetrics(request)
+
+    for (let index = 0; index < 20; index += 1) {
+      recordFeatureUse(appearanceModeState('dark'))
+      recordFeatureUse('appearance_art_custom')
+      recordFeatureUse(interfaceModeState('simple'))
+    }
+    await flush()
+
+    expect(calls.filter(([method]) => method === 'shared_metrics.desktop_feature_use').map(([, p]) => p.area)).toEqual([
+      'appearance_mode_dark',
+      'appearance_art_custom',
+      'interface_mode_simple'
+    ])
+
+    vi.setSystemTime(DAY2)
+    recordFeatureUse(appearanceModeState('dark'))
+    recordFeatureUse('appearance_art_custom')
+    recordFeatureUse(interfaceModeState('simple'))
+    await flush()
+
+    expect(calls.filter(([method]) => method === 'shared_metrics.desktop_feature_use')).toHaveLength(6)
+  })
+
+  it('reports nothing while the profile has not opted in', async () => {
+    const { calls, request } = requester()
+
+    await setMetricsGate(captureDesktopMetricsGate, 'off')
+    bindDesktopMetrics(request)
+
+    for (let index = 0; index < 20; index += 1) {
+      recordFeatureUse(appearanceModeState('light'))
+      recordFeatureUse('appearance_art_none')
+      recordFeatureUse(interfaceModeState('advanced'))
+    }
+    await flush()
+
+    expect(calls).toEqual([])
+    expect(stored()).toBeNull()
+  })
+})
+
 describe('friction', () => {
   it('counts one impression for the same failed turn and both portal clicks without its account URL', async () => {
     const { calls, request } = requester()
@@ -247,9 +304,13 @@ describe('friction', () => {
     expect(slowFrameBucket(120)).toBe('100ms_to_250ms')
     expect(slowFrameBucket(6000)).toBe('gte_5s')
 
+    const records: (Promise<void> | undefined)[] = []
+
     for (let i = 0; i < 50; i++) {
-      recordFriction('slow_frame', '1s_to_5s')
+      records.push(recordFriction('slow_frame', '1s_to_5s'))
     }
+
+    await Promise.all(records)
 
     await flush()
     expect(calls.length).toBe(5)
@@ -791,10 +852,13 @@ describe('per profile, per window', () => {
     w1.recordFeatureUse('projects')
     w2.recordFeatureUse('projects')
 
+    const records: (Promise<void> | undefined)[] = []
+
     for (let attempt = 0; attempt < 25; attempt++) {
-      w1.recordFriction('error_toast', 'network')
-      w2.recordFriction('error_toast', 'network')
+      records.push(w1.recordFriction('error_toast', 'network'), w2.recordFriction('error_toast', 'network'))
     }
+
+    await Promise.all(records)
 
     w1.recordOnboarding('first_message', 'completed')
     w2.recordOnboarding('first_message', 'completed')

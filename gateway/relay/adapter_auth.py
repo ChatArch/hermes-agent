@@ -12,13 +12,18 @@ import logging
 
 from gateway.relay.transport import RelayCredentialsMissing
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from gateway.relay.adapter import RelayAdapter
+
 logger = logging.getLogger("gateway.relay.adapter")
 
 
 class RelayAuthLifecycleMixin:
     """Fatal-error states for a relay that has no credentials yet or had them revoked."""
 
-    def _await_relay_credentials(self, exc: RelayCredentialsMissing) -> bool:
+    def _await_relay_credentials(self: RelayAdapter, exc: RelayCredentialsMissing) -> bool:
         """Record why the relay is not connected and report the connect as failed.
 
         Retryable: the gateway's provision retry obtains credentials and pulls the
@@ -28,7 +33,7 @@ class RelayAuthLifecycleMixin:
         self._set_fatal_error("relay_credentials_missing", str(exc), retryable=True)
         return False
 
-    def _start_revocation_monitor(self) -> None:
+    def _start_revocation_monitor(self: RelayAdapter) -> None:
         """Spawn (once) the task turning a transport auth-revocation into a clean
         non-retryable 'relay disabled' fatal. Idempotent."""
         if self._revocation_monitor is not None and not self._revocation_monitor.done():
@@ -41,7 +46,7 @@ class RelayAuthLifecycleMixin:
             # No running loop (a unit test calling connect() via a stub).
             self._revocation_monitor = None
 
-    async def _watch_for_revocation(self, poll_interval_s: float = 1.0) -> None:
+    async def _watch_for_revocation(self: RelayAdapter, poll_interval_s: float = 1.0) -> None:
         """Poll for a terminal 4401 revocation (opt-out), then surface a non-retryable
         `relay_disabled` fatal so the adapter is cleanly removed rather than queued
         for reconnection (the credential is dead until the instance is recreated)."""

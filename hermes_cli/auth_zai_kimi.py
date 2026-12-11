@@ -128,7 +128,7 @@ def _zai_cached_endpoint(key_hash: str, default_url: str) -> tuple[str | None, s
     state = _load_provider_state(_load_auth_store(), "zai") or {}
     cached = state.get("detected_endpoint")
     known = cached.get("base_url") if isinstance(cached, dict) and cached.get("key_hash", "") == key_hash else ""
-    if known and (cached.get("probe_order") == _ZAI_PROBE_ORDER or str(cached.get("endpoint_id", "")).startswith("coding-")
+    if isinstance(cached, dict) and known and (cached.get("probe_order") == _ZAI_PROBE_ORDER or str(cached.get("endpoint_id", "")).startswith("coding-")
                   or float(cached.get("recheck_after") or 0) > time.time()):
         logger.debug("Z.AI: using cached endpoint %s", known)
         return known, known

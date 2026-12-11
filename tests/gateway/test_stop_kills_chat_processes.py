@@ -14,6 +14,12 @@ from terminal_backends.process_registry import process_registry
 pytestmark = pytest.mark.platforms("posix")
 
 
+@pytest.fixture(autouse=True)
+def _isolated_shell_home(monkeypatch, tmp_path):
+    """Real login shells must not execute the operator's personal startup files."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+
 def _status(key: str) -> list[str]:
     return [p["status"] for p in process_registry.list_sessions(session_key=key)]
 
@@ -41,7 +47,7 @@ async def test_stop_kills_only_this_chats_background_processes(monkeypatch, sess
             reply = await runner._handle_stop_command(event)
         assert "background process" in str(reply), reply  # not "No active task to stop."
         assert _status(key) == ["exited"]
-        assert _status(other_key) == ["running"]  # another chat's process is untouched
+        assert _status(other_key) == ["running"], process_registry.poll(other.id)  # another chat's process is untouched
     finally:
         for proc in (mine, other):
             process_registry.kill_process(proc.id)
@@ -70,7 +76,7 @@ async def test_stop_kills_a_process_a_subagent_handed_back_to_this_chat(monkeypa
         reply = await runner._handle_stop_command(event)
         assert "background process" in str(reply), reply
         assert _status(mine_sid) == ["exited"]
-        assert _status(other_sid) == ["running"]
+        assert _status(other_sid) == ["running"], process_registry.poll(other.id)
     finally:
         for proc in (mine, other):
             process_registry.kill_process(proc.id)

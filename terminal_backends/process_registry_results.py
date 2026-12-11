@@ -128,3 +128,35 @@ def load_completed_results(prefix: str = "") -> dict:
         except (OSError, ValueError, KeyError, TypeError, *STORE_FAILURES):
             logger.debug("Skipping unreadable process result %s", path.name, exc_info=True)
     return results
+
+
+_PROMOTED_NOTE = (
+    "Requested foreground timeout {requested}s exceeds the {cap}s cap, so this command was started as a "
+    "tracked background process with notify_on_complete=true instead of being refused. Do NOT re-run it. "
+    "Its completion (exit code + output tail) arrives as a notification; poll with "
+    "process_manage(action=\"poll\", session_id=...) if you need it sooner."
+)
+
+
+
+_PROMOTED_NOTE_POLL_ONLY = (
+    "Requested foreground timeout {requested}s exceeds the {cap}s cap, so this command was started as a "
+    "tracked background process instead of being refused. Do NOT re-run it. This session cannot receive "
+    "completion notifications, so poll it with process_manage(action=\"poll\", session_id=...) until it exits."
+)
+
+
+
+def promoted_foreground_result(result_json: str, requested_timeout: int, cap: int) -> str:
+    """Attach the foreground->background promotion note to a spawn result (unchanged on error). The
+    note only promises a notification when the spawn actually kept notify_on_complete (finite sessions
+    such as one-shot runners cannot route one back; the spawn already said so and cleared the flag)."""
+    try:
+        data = json.loads(result_json)
+    except (TypeError, ValueError):
+        return result_json
+    if not isinstance(data, dict) or data.get("error"):
+        return result_json
+    template = _PROMOTED_NOTE if data.get("notify_on_complete") else _PROMOTED_NOTE_POLL_ONLY
+    data["promoted_from_foreground"] = template.format(requested=requested_timeout, cap=cap)
+    return json.dumps(data, ensure_ascii=False)

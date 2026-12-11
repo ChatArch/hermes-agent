@@ -330,7 +330,7 @@ def declaration_findings(decl: Decl) -> list[str]:
     return kinds
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, order=True)
 class Finding:
     file: str
     line: int

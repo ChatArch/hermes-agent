@@ -3,6 +3,7 @@ import './routines.css'
 import { useQuery } from '@tanstack/react-query'
 import { useNavigate } from 'react-router'
 
+import { navigateWithFeedback } from '@/app/stable-navigate'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import type { CronJob } from '@/hermes'
@@ -29,11 +30,11 @@ export function useRoutinesPageLinks(owner: AgentSettingsOwner) {
   return {
     create: () => {
       openRoutineSheet({ mode: 'create', profile: owner.profile })
-      navigate(CRON_ROUTE)
+      navigateWithFeedback(navigate, CRON_ROUTE)
     },
     open: (job: CronJob) => {
       selectRoutine(refOf({ ...job, profile: job.profile ?? owner.profile }))
-      navigate(CRON_ROUTE)
+      navigateWithFeedback(navigate, CRON_ROUTE)
     }
   }
 }

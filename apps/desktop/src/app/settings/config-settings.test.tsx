@@ -14,6 +14,8 @@ import { $settingsRequestProfile } from '@/store/settings-scope'
 import { $shellChoice } from '@/store/shell-variant'
 import { $autoSpeakReplies, setAutoSpeakReplies } from '@/store/voice-prefs'
 
+import { hermesConfigKey } from '../hooks/use-config-record'
+
 import { type ConfigSettingsDraft, ConfigSettingsDraftContext } from './config-draft'
 import type { ConfigSettings as ConfigSettingsType } from './config-settings'
 import { SettingsOwnerContext } from './profile-scope'
@@ -107,8 +109,12 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-function renderConfigSettings(activeSectionId = 'safety', onConfigSaved?: () => void, route = '/') {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+function renderConfigSettings(
+  activeSectionId = 'safety',
+  onConfigSaved?: () => void,
+  route = '/',
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+) {
   const importInputRef = createRef<HTMLInputElement>()
 
   const result = render(
@@ -463,6 +469,119 @@ describe.each([false, true])('ConfigSettings autosave, simplified mode %s', simp
     await vi.waitFor(() => expect(saveHermesConfig).toHaveBeenCalled())
     expect($autoSpeakReplies.get()).toBe(false)
   })
+
+  it.each([
+    ['conversation', 'Client Direct', { readAloud: false, shortcut: true }],
+    ['transcription', 'Speech To Text', { readAloud: false, shortcut: false }],
+    ['speech', 'Read Responses Aloud', { readAloud: true, shortcut: false }]
+  ] as const)('Settings → Voice files the Desktop rows on their own tab, not above every tab (%s)', async (page, tabRow, expected) => {
+    getHermesConfigRecord.mockResolvedValue({ voice: { auto_tts: false } })
+    getHermesConfigSchema.mockResolvedValue({
+      fields: {
+        'stt.enabled': { type: 'boolean' },
+        'voice.auto_tts': { type: 'boolean' },
+        'voice.client_direct': { type: 'boolean' }
+      }
+    })
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <ConfigSettings activeSectionId="voice" importInputRef={createRef<HTMLInputElement>()} subpage={page} />
+        </QueryClientProvider>
+      </MemoryRouter>
+    )
+
+    // Wait for the tab's own schema rows, so an absent Desktop row is absent, not still loading.
+    await screen.findByRole('switch', { name: tabRow })
+    expect(Boolean(screen.queryByRole('switch', { name: 'Read replies aloud in this app' }))).toBe(expected.readAloud)
+    expect(Boolean(screen.queryByText('Voice recording shortcut'))).toBe(expected.shortcut)
+  })
+})
+
+const voiceProviderRow = () =>
+  globalThis.document.querySelector('[data-tour="field-tts.provider"]')?.textContent ?? ''
+
+it('adopts an externally saved voice config into a clean draft', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  getHermesConfigRecord.mockResolvedValue({
+    tts: { provider: 'edge', edge: { voice: 'en-US-AriaNeural' }, openai: { model: 'gpt-4o-mini-tts' } }
+  })
+
+  renderConfigSettings('voice', undefined, '/', client)
+  await waitFor(() => expect(voiceProviderRow()).toContain('Edge'))
+  expect(globalThis.document.getElementById('setting-field-tts.openai.model')).toBeNull()
+
+  // Another surface (Agent Overview, Tools & Keys) saves the provider.
+  getHermesConfigRecord.mockResolvedValue({
+    tts: { provider: 'nous', edge: { voice: 'en-US-AriaNeural' }, openai: { model: 'gpt-4o-mini-tts' } }
+  })
+  await client.invalidateQueries()
+
+  // The retained draft adopts the saved record instead of showing the old
+  // provider, and the managed Nous selection exposes its OpenAI audio fields.
+  await waitFor(() => expect(voiceProviderRow()).toContain('Nous'))
+  expect(globalThis.document.getElementById('setting-field-tts.openai.model')).toBeTruthy()
+})
+
+it('leaves unsaved voice edits alone when an external config update lands', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const pending = Promise.withResolvers<{ ok: boolean }>()
+  saveHermesConfig.mockReturnValueOnce(pending.promise)
+  getHermesConfigRecord.mockResolvedValue({ tts: { provider: 'edge' }, stt: { enabled: true } })
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+
+  try {
+    renderConfigSettings('voice', undefined, '/', client)
+    const toggle = await screen.findByRole('switch', { name: 'Speech To Text' })
+    toggle.click()
+    await vi.advanceTimersByTimeAsync(700)
+    expect(saveHermesConfig).toHaveBeenCalledTimes(1)
+
+    // The save is still in flight, so the local edit is not saved yet.
+    getHermesConfigRecord.mockResolvedValue({ tts: { provider: 'nous' }, stt: { enabled: true } })
+    await client.invalidateQueries()
+
+    expect(voiceProviderRow()).toContain('Edge')
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+  } finally {
+    pending.resolve({ ok: true })
+    await vi.advanceTimersByTimeAsync(1)
+    vi.useRealTimers()
+  }
+})
+
+it('cancels an in-flight config refetch before mirroring an autosave', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const stale = Promise.withResolvers<Record<string, unknown>>()
+  getHermesConfigRecord.mockResolvedValueOnce({ tts: { provider: 'edge' }, stt: { enabled: true } })
+  getHermesConfigRecord.mockReturnValueOnce(stale.promise)
+  const cancel = vi.spyOn(client, 'cancelQueries')
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+
+  try {
+    renderConfigSettings('voice', undefined, '/', client)
+    const toggle = await screen.findByRole('switch', { name: 'Speech To Text' })
+    await vi.waitFor(() => expect(getHermesConfigRecord).toHaveBeenCalledTimes(1))
+
+    // A background GET started before the PUT stays in flight.
+    void client.invalidateQueries()
+    await vi.waitFor(() => expect(getHermesConfigRecord).toHaveBeenCalledTimes(2))
+
+    toggle.click()
+    await vi.advanceTimersByTimeAsync(700)
+    await vi.waitFor(() => expect(saveHermesConfig).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() =>
+      expect(cancel).toHaveBeenCalledWith({ queryKey: hermesConfigKey('default'), exact: true })
+    )
+
+    // The stale response lands after the save; it must not undo the edit.
+    stale.resolve({ tts: { provider: 'edge' }, stt: { enabled: true } })
+    await vi.advanceTimersByTimeAsync(10)
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it('lands a ?field deep link inside the folded Advanced even when the config loads late', async () => {
@@ -573,6 +692,32 @@ it("asks the owning agent's gateway what the terminal.backend row can run, befor
   await waitFor(() => expect(getTerminalBackends).toHaveBeenCalled())
   const scopes = getTerminalBackends.mock.calls.map(([scope]) => scope)
   expect(scopes).toEqual(scopes.map(() => owner))
+})
+
+it("shows GPT-Live's key and cost note beside an agent page's voice mode, as app Settings → Voice does", async () => {
+  $shellChoice.set(true)
+  getHermesConfigRecord.mockResolvedValue({ voice: { voice_chat_mode: 'chained' } })
+  getHermesConfigSchema.mockResolvedValue({
+    fields: { 'voice.voice_chat_mode': { options: ['chained', 'gpt-live'], type: 'select' } }
+  })
+
+  render(
+    <MemoryRouter>
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <ConfigSettings activeSectionId="voice" agentLayout importInputRef={createRef<HTMLInputElement>()} />
+      </QueryClientProvider>
+    </MemoryRouter>
+  )
+
+  const row = await waitFor(() => {
+    const found = window.document.querySelector('[data-tour="field-voice.voice_chat_mode"]')
+    expect(found).not.toBeNull()
+
+    return found as HTMLElement
+  })
+
+  expect(row.textContent).toContain('OpenAI API key')
+  expect(row.textContent).toContain('$0.05 per minute')
 })
 
 it('does not publish a completed save after its owner editor unmounts', async () => {
@@ -734,7 +879,7 @@ it('shows the whole agent Runtime & Limits page and leaves desktop and tool-key 
   expect(screen.getByDisplayValue('17')).toBeTruthy()
   expect(screen.getByDisplayValue('1234')).toBeTruthy()
   // …while device-level update policy stays in global Settings.
-  expect(document.getElementById('setting-field-updates.non_interactive_local_changes')).toBeNull()
+  expect(window.document.getElementById('setting-field-updates.non_interactive_local_changes')).toBeNull()
 })
 
 describe('Desktop & startup rows that only act in the native app', () => {
@@ -745,7 +890,7 @@ describe('Desktop & startup rows that only act in the native app', () => {
   const nativeBridge = { setDisableF12: () => undefined, setKeepAwake: () => undefined }
 
   afterEach(() => {
-    delete document.documentElement.dataset.hermesDesktopHost
+    delete window.document.documentElement.dataset.hermesDesktopHost
     Reflect.deleteProperty(window, 'hermesDesktop')
   })
 
@@ -757,7 +902,7 @@ describe('Desktop & startup rows that only act in the native app', () => {
 
   it('leaves them out of the redesigned Webapp, where they would change nothing', async () => {
     $shellChoice.set(true)
-    document.documentElement.dataset.hermesDesktopHost = 'browser'
+    window.document.documentElement.dataset.hermesDesktopHost = 'browser'
     Object.assign(window, { hermesDesktop: {} })
     await renderDesktopPage()
 
@@ -774,7 +919,7 @@ describe('Desktop & startup rows that only act in the native app', () => {
 
   it('keeps every row classic has always drawn, in the Webapp too', async () => {
     $shellChoice.set(false)
-    document.documentElement.dataset.hermesDesktopHost = 'browser'
+    window.document.documentElement.dataset.hermesDesktopHost = 'browser'
     Object.assign(window, { hermesDesktop: {} })
     await renderDesktopPage()
 

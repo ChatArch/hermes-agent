@@ -9,7 +9,25 @@
 import { createContext, type ReactNode, useContext, useLayoutEffect, useRef, useState } from 'react'
 import { type NavigateFunction, type NavigateOptions, type To, useNavigate } from 'react-router'
 
+import { runtimeTranslations } from '@/i18n'
+import { notifyError } from '@/store/notifications'
+
 export const StableNavigateContext = createContext<NavigateFunction | null>(null)
+
+/** Event-only navigation still reports an asynchronous router failure to the person who clicked. */
+export function navigateWithFeedback(navigate: NavigateFunction, to: number | To, options?: NavigateOptions): void {
+  const failed = (error: unknown) => notifyError(error, runtimeTranslations().errors.genericFailure)
+
+  try {
+    const pending = typeof to === 'number' ? navigate(to) : navigate(to, options)
+
+    if (pending) {
+      void pending.catch(failed)
+    }
+  } catch (error) {
+    failed(error)
+  }
+}
 
 /** For the one component that provides it: a navigate whose identity never changes, delegating to
  *  the router's latest one. Its caller re-renders on navigation (it reads the router). */

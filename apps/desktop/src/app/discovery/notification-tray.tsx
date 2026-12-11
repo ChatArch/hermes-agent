@@ -4,6 +4,7 @@ import { useStore } from '@nanostores/react'
 import { useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 
+import { navigateWithFeedback } from '@/app/stable-navigate'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
@@ -143,7 +144,7 @@ export function NotificationBell() {
                 onClick={() => {
                   handOff()
                   openIntroduction()
-                  navigate(NEW_CHAT_ROUTE)
+                  navigateWithFeedback(navigate, NEW_CHAT_ROUTE)
                 }}
               >
                 {copy.tray.openIntroduction}

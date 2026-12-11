@@ -139,6 +139,7 @@ class _locked:
     def __exit__(self, *exc):
         if self._fh is None:
             return
+        assert fcntl is not None  # a handle is opened only on the fcntl-backed entry path
         fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
         self._fh.close()
 

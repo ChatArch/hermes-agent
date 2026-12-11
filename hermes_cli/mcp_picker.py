@@ -206,7 +206,8 @@ def load_server_tools(server_name: str) -> tuple[tuple[PickerTool, ...], str | N
             str(res.get("error") or f"Could not read tools for '{server_name}'."),
             max_chars=120,
         )
-    tools_cfg = cfg.get("tools") if isinstance(cfg.get("tools"), dict) else {}
+    tools_cfg = cfg.get("tools")
+    tools_cfg = tools_cfg if isinstance(tools_cfg, dict) else {}
     include_raw = tools_cfg.get("include")
     exclude_raw = tools_cfg.get("exclude")
     include_set = {str(p) for p in include_raw} if isinstance(include_raw, list) else None
@@ -347,12 +348,12 @@ def execute_server_action(
     return handler(server_name, on_reload)
 
 
-def build_server_radio_rows(servers: Sequence[PickerServer]) -> tuple[list[list[tuple[str, str | None]]], list[str]]:
+def build_server_radio_rows(servers: Sequence[PickerServer]) -> tuple[list[str | Sequence[tuple[str, str | None]]], list[str]]:
     """Build curses_radiolist rich rows with aligned plain-width columns and search labels."""
     if not servers:
         return [], []
     name_width = max(18, min(36, max(len(s.display_title) for s in servers) + 2))
-    rows: list[list[tuple[str, str | None]]] = []
+    rows: list[str | Sequence[tuple[str, str | None]]] = []
     labels: list[str] = []
     for srv in servers:
         st_text, st_style = _status_display(srv.status)

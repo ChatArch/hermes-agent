@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 import { isMain } from './utils.mjs'
 import { targets } from './desktop-release.mjs'
@@ -19,7 +20,10 @@ export function runLegacyBuilder(platform, arch, spawn = spawnSync) {
   pinnedPackageRoot(source, 'app-builder-lib')
   const require = createRequire(path.join(root, 'package.json'))
   const bin = require(path.join(root, 'package.json')).bin['electron-builder']
-  const result = spawn(process.execPath, [path.join(root, bin), ...legacyBuilderArgs(platform, arch)], {
+  const preloads = platform === 'win32'
+    ? ['--import', pathToFileURL(path.join(import.meta.dirname, 'patch-electron-builder-nsis.mjs')).href]
+    : []
+  const result = spawn(process.execPath, [...preloads, path.join(root, bin), ...legacyBuilderArgs(platform, arch)], {
     cwd: desktop, stdio: 'inherit', env: { ...process.env, CSC_IDENTITY_AUTO_DISCOVERY: 'false' }
   })
   if (result.error) throw result.error

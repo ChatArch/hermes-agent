@@ -16,8 +16,15 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures.thread import _worker
 from contextvars import copy_context
+from typing import Protocol, cast
 
 __all__ = ["DaemonThreadPoolExecutor"]
+
+
+class _WorkerWakeQueue(Protocol):
+    """The executor's private work queue also accepts the CPython worker wake sentinel."""
+
+    def put(self, item: None) -> None: ...
 
 
 class DaemonThreadPoolExecutor(ThreadPoolExecutor):
@@ -41,7 +48,7 @@ class DaemonThreadPoolExecutor(ThreadPoolExecutor):
         if self._idle_semaphore.acquire(timeout=0):
             return
 
-        def weakref_cb(_, q=self._work_queue):
+        def weakref_cb(_, q=cast(_WorkerWakeQueue, self._work_queue)):
             q.put(None)
         num_threads = len(self._threads)
         if num_threads < self._max_workers:
@@ -68,4 +75,4 @@ class DaemonThreadPoolExecutor(ThreadPoolExecutor):
                 args=worker_args,
             )
             t.start()
-            self._threads.add(t)
+            cast(set[threading.Thread], self._threads).add(t)

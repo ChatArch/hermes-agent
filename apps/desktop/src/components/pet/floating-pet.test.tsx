@@ -36,7 +36,7 @@ function mount() {
     </MemoryRouter>
   )
 
-  return document.querySelector<HTMLElement>('[data-slot="floating-pet"]')!
+  return window.document.querySelector<HTMLElement>('[data-slot="floating-pet"]')!
 }
 
 const storedPosition = () => JSON.parse(localStorage.getItem(PET_POSITION_KEY) ?? 'null') as { x: number; y: number }
@@ -77,7 +77,7 @@ describe('FloatingPet titlebar rescue', () => {
     expect(mount().style.top).toBe('79px')
   })
 
-  it('clamps a drag back out of the titlebar instead of starting a window move', () => {
+  it('clamps a drag back out of the titlebar instead of starting a window move', async () => {
     $shellChoice.set(false)
     localStorage.setItem(PET_POSITION_KEY, JSON.stringify({ x: 100, y: 300 }))
 
@@ -102,7 +102,7 @@ describe('FloatingPet titlebar rescue', () => {
     })
     expect(pet.style.top).toBe('37px')
 
-    act(() => fireEvent.pointerUp(pet, { clientX: 110, clientY: -50, pointerId: 1 }))
+    await act(() => fireEvent.pointerUp(pet, { clientX: 110, clientY: -50, pointerId: 1 }))
     expect(storedPosition()).toEqual({ x: 100, y: 37 })
   })
 })

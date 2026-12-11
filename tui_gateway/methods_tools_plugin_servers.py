@@ -9,6 +9,13 @@ from pathlib import Path
 
 from .method_ctx import bind_module
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from . import methods_tools as _tools_contract
+
+    _tools_mod = _tools_contract._tools_mod
+
 
 def _plugin_server_rows(
     plugin_dir: Path | None, key: str, *, portable: bool,

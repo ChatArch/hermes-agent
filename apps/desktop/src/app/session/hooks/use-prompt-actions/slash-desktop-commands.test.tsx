@@ -453,8 +453,8 @@ describe('/save writes on the Electron side', () => {
     const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:test-export')
     const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined)
     const clicks: string[] = []
-    const origCreate = document.createElement.bind(document)
-    const createElement = vi.spyOn(document, 'createElement').mockImplementation(((tag: string) => {
+    const origCreate = window.document.createElement.bind(window.document)
+    const createElement = vi.spyOn(window.document, 'createElement').mockImplementation(((tag: string) => {
       const el = origCreate(tag)
 
       if (tag === 'a') {
@@ -462,7 +462,7 @@ describe('/save writes on the Electron side', () => {
       }
 
       return el
-    }) as typeof document.createElement)
+    }) as typeof window.document.createElement)
 
     try {
       const requestGateway = gateway(method =>

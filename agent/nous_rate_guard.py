@@ -112,7 +112,7 @@ def record_turn_rate_limit(agent: Any, headers: Optional[Mapping[str, str]], con
     plan = {}
     if not anonymous and getattr(classified, "status_code", None) == 429:
         wait = max((reset for remaining, reset in _parse_buckets_from_headers(headers).values()
-                    if _is_exhausted(remaining, reset)), default=None)
+                    if reset is not None and _is_exhausted(remaining, reset)), default=None)
         if wait:
             reset_at = time.time() + wait
             try:
@@ -245,7 +245,7 @@ def welcome_refusal_from_headers(
     buckets = _parse_buckets_from_headers(headers).values()
     # Only an empty bucket's reset is a wait; a healthy bucket's reset is just its window end.
     exhausted_wait = max((reset for remaining, reset in buckets
-                          if remaining is not None and remaining <= 0 and (reset or 0) > 0), default=None)
+                          if remaining is not None and remaining <= 0 and reset is not None and reset > 0), default=None)
     wait = (exhausted_wait or parse_retry_after_seconds(lower_headers(headers).get("retry-after"))
             or body_wait or 0.0)
     empty = any(remaining is not None and remaining <= 0 for remaining, _reset in buckets)

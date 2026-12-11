@@ -5,6 +5,13 @@ from __future__ import annotations
 from .method_ctx import bind_module
 from .methods_projects import _TREE_RPC_METHODS, _tree_pool
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from . import server as _server_contract
+
+    _err = _server_contract._err
+
 
 def handle_request(req: dict) -> dict | None:
     from hermes_cli.backend_retirement import retirement

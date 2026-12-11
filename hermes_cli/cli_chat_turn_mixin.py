@@ -28,6 +28,11 @@ from hermes_cli.cli_abandoned_turn import (
 )
 from hermes_cli.cli_agent_setup_mixin import _retire_agent
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from cli import HermesCLI
+
 
 def _program_outcome(result):
     """OSC 7501 (state, msg) for a finished turn. No result = the monitor gave up on a still-running
@@ -207,7 +212,7 @@ class CLIChatTurnMixin:
             return
         GatewayRunner._apply_fallback_chain_to_agent(agent, self._fallback_model)
 
-    def chat(self, message, images: list | None = None, voice_input: bool = False) -> Optional[str]:
+    def chat(self: HermesCLI, message, images: list | None = None, voice_input: bool = False) -> Optional[str]:
         """Run one user turn; returns the agent's response, or None on error.
 
         Input typed while the agent runs goes to ``_interrupt_queue`` (separate from
@@ -465,7 +470,7 @@ class CLIChatTurnMixin:
             turn.voice_prefix = ("[Voice input — respond concisely and conversationally, "
                                  "2-3 sentences max. No code blocks or markdown.] ")
 
-    def _chat_run_agent(self, turn, message):
+    def _chat_run_agent(self: HermesCLI, turn, message):
         """Agent-thread body: bind per-thread callbacks/approval key, prepend one-shot notes, run the turn."""
         from cli import (
             _prepend_note_to_message, set_approval_callback, set_secret_capture_callback,
@@ -488,6 +493,7 @@ class CLIChatTurnMixin:
             reset_current_session_key = None  # type: ignore[assignment]
             _approval_session_token = None
         agent_message = turn.voice_prefix + message if turn.voice_prefix else message
+        assert self.agent is not None
         self.agent._voice_turn_pending = bool(turn.voice_prefix)  # auxiliary.voice_chat route
         # One-shot /model and /reload skills notes; _prepend_note_to_message also handles
         # multimodal content-part lists (string concat raised TypeError with an image).
@@ -591,7 +597,7 @@ class CLIChatTurnMixin:
                 except Exception:
                     pass
 
-    def _chat_monitor_agent_thread(self, turn, agent_thread):
+    def _chat_monitor_agent_thread(self: HermesCLI, turn, agent_thread):
         """Poll the interrupt queue while the agent thread runs; returns the interrupting message (or None)."""
         from cli import _cprint, logger
         # Ambient "thinking" blips in voice mode; skipped per-blip while TTS speaks, the mic
@@ -631,6 +637,7 @@ class CLIChatTurnMixin:
             if turn.stop_event is not None:
                 turn.stop_event.set()
             interrupted_agent = self.agent
+            assert interrupted_agent is not None
             interrupted_agent.interrupt(interrupt_msg)
             # Modal prompts gate input until reset — otherwise the CLI freezes after an
             # interrupt until the prompt's own timeout.
@@ -658,7 +665,7 @@ class CLIChatTurnMixin:
             agent_thread.join(timeout=30)  # should be done already; guard edge cases
         return interrupt_msg
 
-    def _chat_settle_turn(self, turn):
+    def _chat_settle_turn(self: HermesCLI, turn):
         """After the agent thread ends: freeze timers, flush streams, drain TTS, sync history/session id."""
         if self._prompt_start_time is not None:
             self._prompt_duration = max(0.0, time.time() - self._prompt_start_time)
@@ -686,7 +693,7 @@ class CLIChatTurnMixin:
         time.sleep(0.15)
         adopt_turn_state(self, turn, self.agent)
 
-    def _handle_discard_command(self, cmd_original: str):
+    def _handle_discard_command(self: HermesCLI, cmd_original: str):
         """/discard <admission_id>: acknowledge a turn the gateway lost in a restart without replaying
         it (the owner's fenced ``prompt.resolve_unknown``), so prompts may run again."""
         from cli import _cprint
@@ -726,6 +733,7 @@ class CLIChatTurnMixin:
             pending, _ = self._chat_resolve_interrupt(turn, agent_thread, interrupt_msg, response)
             if pending:
                 self._pending_input.put(pending)
+            deliver_leftover_steer(self, turn)  # muting hides the reply, never the user's /steer
             return None
         # "failed"/"partial" with an empty final_response: no usable answer.
         if turn.result and (turn.result.get("failed") or turn.result.get("partial")) and not response:
@@ -967,8 +975,23 @@ def print_reply_box(cli, response, *, mode=None):
     if getattr(cli, "_modern_layout", False):
         from hermes_cli.cli_modern_layout import answer_label, closing_separator
         _cprint(answer_label())
-        ChatConsole().print(_render_final_assistant_content(response, mode=mode),
-                            style=_resp_text, soft_wrap=True)  # terminal wraps; resize re-flows
+        # soft_wrap leaves the row to the terminal (clean copy, ragged edge). With
+        # display.answer_wrap: word, prose is broken on word boundaries — raw/strip text
+        # through the same selective wrapper as the stream (rich would wrap fenced code
+        # and split URLs too), and rendered markdown by rich itself.
+        _word = getattr(cli, "_answer_wrap_word", False)
+        if _word and mode in ("raw", "strip"):
+            from cli import _terminal_width_for_streaming, realign_markdown_tables
+            from hermes_cli.cli_modern_layout import wrap_answer_rows
+            _strip = mode == "strip"
+            _text = "\n".join(wrap_answer_rows(response, _terminal_width_for_streaming(), strip=_strip))
+            if _strip:  # the strip path always re-padded tables; keep that
+                _text = realign_markdown_tables(_text, _terminal_width_for_streaming())
+            ChatConsole().print(_render_final_assistant_content(_text, mode="raw"),
+                                style=_resp_text, soft_wrap=True)
+        else:
+            ChatConsole().print(_render_final_assistant_content(response, mode=mode),
+                                style=_resp_text, soft_wrap=not _word)
         _cprint(closing_separator(True))
         return
     ChatConsole().print(Panel(

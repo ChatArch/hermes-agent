@@ -12,9 +12,12 @@ from dataclasses import replace
 from datetime import datetime
 from gateway.config import Platform
 from gateway.session_lifecycle import CHAT_ADOPTED_MARKER, is_delegate_child_row
+from gateway.session_persistence import OWNER_HAND_BACK_RESET
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
+
 if TYPE_CHECKING:
+    from persistence_assembly import Persistence
     from gateway.session import SessionEntry, SessionSource
 
 # Log-record parity with the origin module.
@@ -33,6 +36,9 @@ def _origin_json(source) -> Optional[str]:
 
 class SessionRecoveryMixin:
     """SessionStore durable-row recovery and the SQLite side of routing transitions."""
+
+    if TYPE_CHECKING:
+        def _persistence_for_key(self, session_key: Optional[str]) -> Optional[Persistence]: ...
 
     def _poisoned_route_owner(self, session_key: str, session_id: str) -> Optional[str]:
         """The chat session a delegate child took *session_key*'s route from, or None. Read-only.
@@ -88,9 +94,7 @@ class SessionRecoveryMixin:
         route's own settings (model override, /yolo, name, origin) and none of the child's turn state.
         The child's crash-left active-turn marker would resume the chat at startup, and a /stop
         suspension taken while the route named the child would end the chat's reopened row."""
-        from dataclasses import replace
-        return replace(entry, session_id=owner, active_turn_token=None, active_turn_started_at=None,
-                       resume_pending=False, resume_reason=None, last_resume_marked_at=None, suspended=False)
+        return replace(entry, session_id=owner, **OWNER_HAND_BACK_RESET)
 
     def _resolve_profile_for_key(self, source: Optional[SessionSource] = None) -> Optional[str]:
         """Profile namespace for session keys: None when multiplexing is off (legacy
@@ -361,6 +365,7 @@ class SessionRecoveryMixin:
         explicit boundary, or stale-route recovery resurrects it over the reset. ``log(exc)`` reports failures."""
         try:
             store = self._persistence_for_key(session_key)
+            assert store is not None, "session storage unavailable"
             store.sessions.promote_to_reset(session_id, reason)
             from gateway.session_bot import release_superseded_bot_chat
             release_superseded_bot_chat(store, self, session_key, session_id)
@@ -375,7 +380,9 @@ class SessionRecoveryMixin:
     def _reopen_session_row(self, session_key: str, session_id: str, *, log_prefix: str = "") -> None:
         """Best-effort ``sessions.reopen``; failures are debug-logged only."""
         try:
-            self._persistence_for_key(session_key).sessions.reopen(session_id)
+            store = self._persistence_for_key(session_key)
+            assert store is not None, "session storage unavailable"
+            store.sessions.reopen(session_id)
         except Exception as exc:
             if log_prefix:
                 logger.debug("%s: %s", log_prefix, exc)
@@ -388,6 +395,7 @@ class SessionRecoveryMixin:
         not read the session the user chose as a stale capture and move the chat off it. ``_delegate_from``
         is kept: compression lineage and the still-running worker's publish check both read it."""
         store = self._persistence_for_key(session_key)
+        assert store is not None, "session storage unavailable"
         record = store.sessions.get(session_id)
         if not (record and is_delegate_child_row(record.as_session_row())):
             return False
@@ -525,7 +533,9 @@ class SessionRecoveryMixin:
             from persistence.conversation.sessions import NewSession
             spec = dict(db_create_kwargs)
             origin_json = spec.pop("origin_json")
-            self._persistence_for_key(session_key).sessions.create(
+            store = self._persistence_for_key(session_key)
+            assert store is not None, "session storage unavailable"
+            store.sessions.create(
                 NewSession(**spec, origin=None if origin_json is None else json.loads(origin_json)))
             self._record_gateway_session_peer(
                 db_create_kwargs["session_id"], session_key, origin, display_name=display_name)

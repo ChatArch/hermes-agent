@@ -87,6 +87,10 @@ jobs:
       - name: Release contract tests
         working-directory: apps/desktop
         run: pnpm exec vitest run --project electron scripts/local-pack-publish.test.mjs scripts/desktop-release.test.mjs electron/install-source.test.ts scripts/write-build-stamp.test.mjs electron/bootstrap-runner.test.ts --maxWorkers=2
+      - name: Verify NSIS directives with the native custom compiler path
+        if: matrix.platform == 'win32'
+        working-directory: apps/desktop
+        run: pnpm exec vitest run --project electron scripts/nsis-compiler-input.test.mjs scripts/nsis-compiler-input.windows.test.mjs --maxWorkers=1
       - name: Build shell and stage native dependencies
         run: pnpm --dir apps/desktop run build
       - name: Build unsigned installers (never publish)

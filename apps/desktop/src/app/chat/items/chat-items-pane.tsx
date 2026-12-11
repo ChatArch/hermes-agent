@@ -4,6 +4,7 @@ import { useStore } from '@nanostores/react'
 import { type ReactNode, useState } from 'react'
 import { useNavigate } from 'react-router'
 
+import { navigateWithFeedback } from '@/app/stable-navigate'
 import type { ArtifactRecord as IndexedItem } from '@/app/artifacts/artifact-utils'
 import type { IndexedChat } from '@/app/artifacts/item-index-snapshot'
 import { ArtifactPreview } from '@/app/chat/right-rail/preview-artifact'
@@ -145,7 +146,7 @@ function RoutineRow({ job }: { job: CronJob }) {
       meta={describeSchedule(job.schedule, words, job.next_run_at)}
       onOpen={() => {
         selectRoutine({ id: job.id, profile: job.profile ?? '' })
-        navigate(CRON_ROUTE)
+        navigateWithFeedback(navigate, CRON_ROUTE)
       }}
       title={routineTitle(job)}
       trailing={

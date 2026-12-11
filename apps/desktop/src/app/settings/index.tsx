@@ -4,6 +4,7 @@ import { useStore } from '@nanostores/react'
 import { type ComponentType, type ReactNode, useCallback, useEffect, useMemo, useRef } from 'react'
 import { Navigate, useLocation, useNavigate } from 'react-router'
 
+import { navigateWithFeedback } from '@/app/stable-navigate'
 import { Button } from '@/components/ui/button'
 import { codiconIcon } from '@/components/ui/codicon'
 import { KbdCombo } from '@/components/ui/kbd'
@@ -32,6 +33,7 @@ import {
   Search,
   Settings2,
   ShieldLock,
+  SlidersHorizontal,
   Upload,
   Wrench,
   Zap
@@ -67,6 +69,7 @@ import { KeybindSettings } from './keybind-settings'
 import { KEYS_VIEWS, KeysSettings, type KeysView } from './keys-settings'
 import { movedSettingsTabRedirect } from './moved-tabs'
 import { NotificationsSettings } from './notifications-settings'
+import { SettingsPageHeaderActionsHost, SettingsPageHeaderSlot } from './page-header-slot'
 import {
   PAGE_SCOPED_PARAMS,
   PLUGINS_NAV_ICON,
@@ -373,7 +376,7 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged, statu
       query.set('connection', activeConnectionId)
     }
 
-    navigate(`${SETTINGS_ROUTE}?${query}`)
+    navigateWithFeedback(navigate, `${SETTINGS_ROUTE}?${query}`)
   }
 
   // MCP moved out of Settings into Capabilities. Keep old `/settings?tab=mcp`
@@ -650,6 +653,13 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged, statu
                 id: 'kview:settings',
                 label: t.settings.nav.keysSettings,
                 onSelect: () => openKeysView('settings')
+              },
+              {
+                active: activeView === 'keys' && keysView === 'custom',
+                icon: SlidersHorizontal,
+                id: 'kview:custom',
+                label: t.settings.nav.keysCustom,
+                onSelect: () => openKeysView('custom')
               }
             ],
             icon: KeyRound,
@@ -790,7 +800,7 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged, statu
       view={providerView}
     />
   ) : activeView === 'keys' ? (
-    <KeysSettings view={keysView} />
+    <KeysSettings onViewChange={openKeysView} view={keysView} />
   ) : activeView === 'billing' ? (
     <BillingSettings />
   ) : RedesignSettingsPage ? (
@@ -834,19 +844,24 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged, statu
           <SettingsSurface home={showsHome}>
             <SettingsBreadcrumbContext.Provider value>
               <SystemStatusItemsContext.Provider value={statusItems}>
-                {headerGroup && (
-                  <SettingsSubpageHeader
-                    child={headerChild}
-                    description={pageDescription}
-                    group={headerGroup}
-                    groupNavigable={headerGroupNavigable}
-                  />
-                )}
-                {needsSubpageRedirect ? (
-                  <Navigate replace to={{ hash, pathname, search: `?${subpageSearch}` }} />
-                ) : (
-                  activeSettingsContent
-                )}
+                {/* The frame owns the H1; a page mounts its own actions into the header slot it
+                    renders here (HADESK-627). */}
+                <SettingsPageHeaderActionsHost>
+                  {headerGroup && (
+                    <SettingsSubpageHeader
+                      child={headerChild}
+                      description={pageDescription}
+                      group={headerGroup}
+                      groupNavigable={headerGroupNavigable}
+                      trailing={<SettingsPageHeaderSlot />}
+                    />
+                  )}
+                  {needsSubpageRedirect ? (
+                    <Navigate replace to={{ hash, pathname, search: `?${subpageSearch}` }} />
+                  ) : (
+                    activeSettingsContent
+                  )}
+                </SettingsPageHeaderActionsHost>
               </SystemStatusItemsContext.Provider>
             </SettingsBreadcrumbContext.Provider>
           </SettingsSurface>

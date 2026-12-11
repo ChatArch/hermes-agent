@@ -12,7 +12,7 @@ import logging
 import subprocess
 import threading
 import time
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Protocol, Self, cast
 
 if TYPE_CHECKING:
     from terminal_backends.environment import BaseEnvironment
@@ -86,6 +86,13 @@ def _quiet_start_graceful(env: BaseEnvironment, proc):
     return None
 
 
+class _GracefulKillToken(Protocol):
+    """Backend token types finish one batch of their own pending graceful terminations."""
+
+    @classmethod
+    def finish_batch(cls, tokens: list[Self]) -> None: ...
+
+
 def _finish_graceful_pending(pending: list) -> None:
     """Wait once across all fanned-out graceful kills and escalate survivors together."""
     by_type: dict[type, list] = {}
@@ -93,7 +100,7 @@ def _finish_graceful_pending(pending: list) -> None:
         by_type.setdefault(type(token), []).append(token)
     for token_cls, tokens in by_type.items():
         try:
-            token_cls.finish_batch(tokens)
+            cast(type[_GracefulKillToken], token_cls).finish_batch(tokens)
         except Exception:
             logger.debug("exit-time graceful kill finish failed", exc_info=True)
 

@@ -299,9 +299,14 @@ def module_renames(moves: dict[str, str]) -> Callable[[str], str]:
         first.setdefault(new, old)
     # Modules folded into one file read as its first old name, on both sides: the other old names too.
     dotted = first | {old: first[new] for old, new in moves.items() if first[new] != old}
-    old_of = dotted | {name.replace(".", "/"): spelled.replace(".", "/") for name, spelled in dotted.items()}
-    names = re.compile(r"(?<![\w./])(" + "|".join(map(re.escape, sorted(old_of, key=len, reverse=True)))
-                       + r")(?!\w)")
+    paths = {name.replace(".", "/"): spelled.replace(".", "/") for name, spelled in dotted.items()}
+    # A top-level package has the same key in both spellings, but different old names
+    # ("backend" -> "tools.env" versus "tools/env"). Select its spelling by the separator.
+    path_names = "|".join(re.escape(name) + (r"(?=/)" if "/" not in name else "")
+                          for name in sorted(paths, key=len, reverse=True))
+    module_names = "|".join(map(re.escape, sorted(dotted, key=len, reverse=True)))
+    names = re.compile(r"(?<![\w./])(?:(?P<path>" + path_names + r")|(?P<module>"
+                       + module_names + r"))(?!\w)")
     # ``from pkg import module`` names a moved module in two pieces, which the pattern above cannot see.
     # The local name is dropped on both sides: a move may add ``as`` to keep it, and it is the same import.
     split_of = {tuple(name.rpartition(".")[::2]): spelled.rpartition(".")[::2]
@@ -314,7 +319,10 @@ def module_renames(moves: dict[str, str]) -> Callable[[str], str]:
             pair = (m.group(1), m.group(3))
             old = split_of.get(pair, pair if pair in moved else None)
             return m.group(0) if old is None else f"from {old[0]} import {m.group(2)}{old[1]}"
-        return _import_without_source(names.sub(lambda m: old_of[m.group(1)], split.sub(whole, code)))
+        def original(m: re.Match[str]) -> str:
+            path = m.group("path")
+            return paths[path] if path is not None else dotted[m.group("module")]
+        return _import_without_source(names.sub(original, split.sub(whole, code)))
     return as_base
 
 

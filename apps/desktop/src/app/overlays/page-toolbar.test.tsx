@@ -137,8 +137,28 @@ describe('below wide', () => {
   })
 })
 
+it('leaves the empty toolbar centre draggable and carries only its page controls out of the drag region', () => {
+  const { container, rerender } = render(<PageToolbar onBack={vi.fn()} />)
+  const centre = container.querySelector<HTMLElement>('[data-slot="page-toolbar-center"]')!
+
+  expect(centre.className).not.toContain('[-webkit-app-region:no-drag]')
+  expect(container.querySelector('[data-slot="page-toolbar-children"]')).toBeNull()
+
+  rerender(
+    <PageToolbar onBack={vi.fn()}>
+      <button type="button">Page controls</button>
+    </PageToolbar>
+  )
+
+  expect(centre.className).not.toContain('[-webkit-app-region:no-drag]')
+  expect(container.querySelector<HTMLElement>('[data-slot="page-toolbar-children"]')!.className).toContain(
+    '[-webkit-app-region:no-drag]'
+  )
+  expect(screen.getByRole('button', { name: 'Page controls' })).toBeTruthy()
+})
+
 it('leaves Back and Forward to the browser when the app is hosted in one', () => {
-  document.documentElement.dataset.hermesDesktopHost = 'browser'
+  window.document.documentElement.dataset.hermesDesktopHost = 'browser'
 
   try {
     render(<PageToolbar onBack={vi.fn()} />)
@@ -146,6 +166,6 @@ it('leaves Back and Forward to the browser when the app is hosted in one', () =>
     expect(screen.queryByRole('button', { name: 'Back' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Forward' })).toBeNull()
   } finally {
-    delete document.documentElement.dataset.hermesDesktopHost
+    delete window.document.documentElement.dataset.hermesDesktopHost
   }
 })

@@ -199,7 +199,10 @@ def strip_sandbox_privileges(docker_exe: str, container_id: str, info: Optional[
     of creating it root-owned. A pass that cannot run warns once per sandbox dir."""
     if info is None:
         info = _inspect(docker_exe, container_id) if _handback_ids(docker_exe) else None
-    if not (mounts := _sandbox_binds(info) if info and _runs_as_root(info) else []):
+    if not info or not _runs_as_root(info):
+        return
+    mounts = _sandbox_binds(info)
+    if not mounts:
         return
     target = _throwaway(container_id, info, [a for src, dst in mounts
                                              for a in ("--mount", f"type=bind,src={src},dst={dst}")])

@@ -101,3 +101,45 @@ def test_a_function_moved_into_tools_keeps_its_function_level_import(tmp_path, c
     code, out = _verdict(repo, base, {"mod.py": "def stays():\n    import json\n    return json\n",
                                       "tools/moved.py": arrives}, capsys)
     assert code == (1 if blocks else 0), out
+
+
+@pytest.mark.parametrize("extra, blocks", [
+    ("", False),
+    ("\n\ndef copied():\n    from terminal_backends.runtime_scope import value\n    return value()\n", True),
+    ("\n\ndef added():\n    from terminal_backends.runtime_scope import extra\n    return extra()\n", True),
+])
+def test_top_level_package_move_keeps_only_existing_local_import_debt(tmp_path, capsys, extra, blocks):
+    repo, _ = _repo(tmp_path)
+    caller = "def existing():\n    from {} import value\n    return value()\n"
+    moves = {"hermes_agent/compat/moves.py":
+             'MOVES: dict[str, str] = {"tools.environments": "terminal_backends"}\n'}
+    base = _commit(repo, {"tools/caller.py": caller.format("tools.environments.scope"),
+                          "tools/environments/scope.py": "def value():\n    return 1\n"})
+    # The package moved, while this helper was renamed and expanded enough that git does
+    # not infer its individual module move. Importing the same name still follows its owner.
+    helper = "def value():\n    return 2\n\ndef extra():\n    return 3\n" + "VALUE = 0\n" * 20
+    code, out = _verdict(repo, base, {**moves, "tools/environments/scope.py": None,
+                                      "terminal_backends/runtime_scope.py": helper,
+                                      "tools/caller.py": caller.format("terminal_backends.runtime_scope") + extra}, capsys)
+    assert code == (1 if blocks else 0), out
+    assert ("PLC0415  existing" in out) is False, out
+    if blocks:
+        assert "PLC0415" in out, out
+
+
+@pytest.mark.parametrize("extra, blocks", [
+    ("", False),
+    ('\n\ndef added():\n    return subprocess.run(["python", "terminal_backends/other.py"])\n', True),
+])
+def test_top_level_package_move_keeps_filesystem_path_debt(tmp_path, capsys, extra, blocks):
+    repo, _ = _repo(tmp_path)
+    caller = 'import subprocess\n\ndef existing():\n    return subprocess.run(["python", "{}/child.py"])\n'
+    base = _commit(repo, {"tools/caller.py": caller.format("tools/environments")})
+    code, out = _verdict(repo, base, {
+        "hermes_agent/compat/moves.py":
+            'MOVES: dict[str, str] = {"tools.environments": "terminal_backends"}\n',
+        "tools/caller.py": caller.format("terminal_backends") + extra,
+    }, capsys)
+    assert code == (1 if blocks else 0), out
+    if blocks:
+        assert "HX006" in out, out

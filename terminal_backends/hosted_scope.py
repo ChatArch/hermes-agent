@@ -66,8 +66,8 @@ class ProcessStream:
     ``None`` while it runs."""
 
     ref: ProcessRef
-    stdin: IO[bytes]
-    stdout: IO[bytes]
+    stdin: IO[bytes] | ScopedPipe
+    stdout: IO[bytes] | ScopedPipe
     poll: Callable[[], Optional[int]] = field(compare=False)
 
 
@@ -190,8 +190,8 @@ def require_hosted_interface(inner: Any, env_type: str) -> None:
     if missing or blind:
         raise HostedSandboxRequired(
             f"terminal.backend {env_type!r} does not implement the hosted operation interface: "
-            + "; ".join(filter(None, (missing and f"missing {', '.join(missing)}",
-                                      blind and f"{', '.join(blind)} must accept scope="))))
+            + "; ".join(filter(None, (f"missing {', '.join(missing)}" if missing else "",
+                                      f"{', '.join(blind)} must accept scope=" if blind else ""))))
 
 
 class ScopedEnvironment:

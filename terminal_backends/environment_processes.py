@@ -20,15 +20,26 @@ import shlex
 import subprocess
 import threading
 import uuid
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, Protocol, cast
 
 from terminal_backends.hosted_scope import ProcessRef, ProcessStream
+
+if TYPE_CHECKING:
+    from terminal_backends.environment import BaseEnvironment
+
+
+class _RemoteProcessMetadata(Protocol):
+    _hermes_remote_pidfile: str
+
 
 logger = logging.getLogger("terminal_backends")
 
 
 class LongLivedProcessMixin:
     """``start_process`` / ``attach_process`` / ``stop_process`` for a :class:`BaseEnvironment`."""
+
+    if TYPE_CHECKING:
+        def _kill_process(self, proc: subprocess.Popen) -> None: ...
 
     def _long_lived(self) -> dict[str, subprocess.Popen]:
         state = self.__dict__.get("_long_lived_state")
@@ -49,10 +60,11 @@ class LongLivedProcessMixin:
 
     def _spawn_long_lived(self, argv: list[str], child_env: Optional[dict]) -> subprocess.Popen:
         from terminal_backends.streams import exec_prefix, open_stream, sandbox_temp_dir
+        env = cast("BaseEnvironment", self)
         try:
-            prefix = exec_prefix(self)  # type: ignore[arg-type]  # a BaseEnvironment at runtime, the mixin in isolation
+            prefix = exec_prefix(env)
             if prefix is None:
-                return open_stream(self, argv, child_env=child_env)  # type: ignore[arg-type]
+                return open_stream(env, argv, child_env=child_env)
             # A backend with an exec prefix (docker exec -i, ssh, a plugin prefix) runs the service
             # inside the sandbox behind a LOCAL client; killing that client need not stop it. The
             # service's pid is therefore recorded inside the sandbox before it execs, and
@@ -64,13 +76,13 @@ class LongLivedProcessMixin:
             # the pid goes its start time (field 22 of /proc/<pid>/stat, the 20th after the last ``)``
             # since the command name may hold both; exec keeps it), so the stop never signals a process
             # that reused the pid. The fields are split inside ``$( )``, so ``"$@"`` stays the service's.
-            pidfile = f"{sandbox_temp_dir(self)}/hermes_llp_{uuid.uuid4().hex[:16]}.pid"  # type: ignore[arg-type]
+            pidfile = f"{sandbox_temp_dir(env)}/hermes_llp_{uuid.uuid4().hex[:16]}.pid"
             record = ("echo $$ $({ read -r s < /proc/$$/stat; } 2>/dev/null; s=${s##*\\)}; set -- $s; echo \"${20:-}\")"
                       f" > {shlex.quote(pidfile)} 2>/dev/null")
             wrapper = ["/bin/sh", "-c", f"{record}; exec \"$@\"", "sh", *(str(word) for word in argv)]
             exports = {key: str(value) for key, value in (child_env or {}).items()}
-            proc = open_stream(self, wrapper, child_env=exports)  # type: ignore[arg-type]
-            proc._hermes_remote_pidfile = pidfile  # type: ignore[attr-defined]  # teardown metadata, not a pipe
+            proc = open_stream(env, wrapper, child_env=exports)
+            cast(_RemoteProcessMetadata, proc)._hermes_remote_pidfile = pidfile
             return proc
         except RuntimeError as exc:
             raise NotImplementedError(str(exc)) from exc
@@ -162,7 +174,7 @@ class LongLivedProcessMixin:
         self._stop_remote_service(proc, scope)
         owned_pgid = getattr(proc, "_hermes_owned_pgid", None)
         if proc.poll() is None or owned_pgid is not None:
-            self._kill_process(proc)  # type: ignore[attr-defined]  # signals the group even with the leader gone
+            self._kill_process(proc)  # signals the group even with the leader gone
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:

@@ -192,6 +192,8 @@ class PortForward:
             return
 
         request: list[bytes] = []
+        stdin = proc.stdin
+        assert stdin is not None  # open_stream requested a stdin pipe
 
         def to_remote() -> None:
             try:
@@ -201,13 +203,13 @@ class PortForward:
                         break
                     if not request:
                         request.append(data)
-                    proc.stdin.write(data)
-                    proc.stdin.flush()
+                    stdin.write(data)
+                    stdin.flush()
             except (OSError, ValueError):
                 pass
             finally:
                 try:
-                    proc.stdin.close()
+                    stdin.close()
                 except OSError:
                     pass
 

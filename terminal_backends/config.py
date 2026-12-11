@@ -315,3 +315,19 @@ def _tenv(name: str, default: str = "") -> str:
 def _tenv_bool(name: str, default: str) -> bool:
     """Scope-aware boolean ``TERMINAL_*`` read: true/1/yes (case-insensitive)."""
     return _tenv(name, default).lower() in {"true", "1", "yes"}
+
+
+def _safe_parse_import_env(name: str, default: Any, converter, type_label: str):
+    """Parse a module-level numeric env var; a malformed value must never make
+    the module unloadable at import time (CLI, ACP, tests, tool discovery)."""
+    raw = os.getenv(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return converter(raw)
+    except (TypeError, ValueError):
+        logger.warning(
+            "Invalid value for %s: %r (expected %s). Falling back to %r.",
+            name, raw, type_label, default,
+        )
+        return default

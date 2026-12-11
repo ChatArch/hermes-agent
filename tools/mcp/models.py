@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Optional
+from utils.text import strip_unicode_tags, strip_tool_metadata_text
 
 if TYPE_CHECKING:
     from tools.mcp.connection import MCPServerTask
@@ -189,13 +190,11 @@ def _env_ref_name(ref: str) -> str:
 
 
 def _sanitize_error(text: str) -> str:
-    from utils.text import strip_unicode_tags
 
     return strip_unicode_tags(_CREDENTIAL_PATTERN.sub("[REDACTED]", text))
 
 
 def exact_mcp_identifier(value, what: str):
-    from utils.text import strip_tool_metadata_text
 
     if isinstance(value, str) and strip_tool_metadata_text(value) != value:
         logger.warning("MCP %s %r carries invisible characters; kept as-is (the server matches it)", what, value)

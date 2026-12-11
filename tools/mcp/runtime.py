@@ -9,6 +9,7 @@ import errno
 import logging
 import os
 import signal as _signal
+import sys
 import threading
 import time
 from collections.abc import Generator, Iterable
@@ -17,6 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 
+from agent.async_utils import safe_schedule_threadsafe
 from hermes_cli.process_identity import is_owner_death_supervisor, release_process_groups
 from hermes_constants import get_hermes_home
 from tools.context import is_interrupted
@@ -373,7 +375,6 @@ def _stop_mcp_loop(*, only_if_idle: bool = False) -> bool:
         return True
     future = None
     if loop.is_running():
-        from agent.async_utils import safe_schedule_threadsafe
 
         future = safe_schedule_threadsafe(
             _drain_and_stop_mcp_loop(),
@@ -587,14 +588,13 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
         with _store.lock:
             loop = _store.loop
         if loop is not None and loop.is_running():
-            from agent.async_utils import safe_schedule_threadsafe
 
             future = safe_schedule_threadsafe(_shutdown(), loop, logger=logger, log_message="MCP shutdown: failed to schedule")
             if future is not None:
                 try:
                     future.result(timeout=timeout)
                 except BaseException as exc:
-                    logger.debug("Error during MCP shutdown: %s", exc)
+                    logger.debug("Error during MCP shutdown: %s", exc, exc_info=True)
 
     with _store.lock:
         if not servers_snapshot:
@@ -602,9 +602,10 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
         _clear_connect_cooldowns(None if wildcard else selected_status)
     _stop_mcp_loop(only_if_idle=not wildcard)
     if names is None:
-        from tools.mcp.transport import _close_mcp_stderr_logs
-
-        _close_mcp_stderr_logs(scope=scope)
+        # Transport owns its log handles and imports this runtime; no transport means no opened handles.
+        transport = sys.modules.get("tools.mcp.transport")
+        if transport is not None:
+            transport._close_mcp_stderr_logs(scope=scope)
 
 
 def _take_reapable_pids(include_active: bool, server_name: Optional[str]) -> tuple[dict[int, str], dict[int, int], dict[int, int]]:

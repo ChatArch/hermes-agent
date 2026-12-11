@@ -107,7 +107,7 @@ it('rejects ambiguous bare ids, but retains an event-proven prompt owner and sou
   expect(result.current.has('gateway-a')).toBe(false)
 })
 
-it('includes schedule runs, scoped schedule failures and offscreen background work without new requests', () => {
+it('includes schedule runs, scoped schedule failures and offscreen background work without new requests', async () => {
   const cron = makeSessionInfo({
     id: 'run',
     source: 'cron',
@@ -124,7 +124,7 @@ it('includes schedule runs, scoped schedule failures and offscreen background wo
   expect(result.current.get('gateway-a')?.kind).toBe('running')
   expect(result.current.get('gateway-b')).toMatchObject({ kind: 'running', session: cron })
 
-  act(() =>
+  await act(() =>
     commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000research'), [
       {
         id: 'schedule',
@@ -136,7 +136,7 @@ it('includes schedule runs, scoped schedule failures and offscreen background wo
   )
   expect(result.current.get('gateway-b')).toEqual({ kind: 'failed', since: Date.parse('2026-11-10T09:00:00Z') })
   expect(result.current.get('gateway-a')?.kind).toBe('running')
-  act(() =>
+  await act(() =>
     commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000research'), [
       {
         id: 'schedule',
@@ -154,7 +154,7 @@ it('includes schedule runs, scoped schedule failures and offscreen background wo
   expect(result.current.size).toBe(0)
 })
 
-it('attributes aggregate schedules to each profile without crossing explicit machine scopes', () => {
+it('attributes aggregate schedules to each profile without crossing explicit machine scopes', async () => {
   const roster = [
     ...agents,
     { ...agents[1], id: 'other', targetProfile: 'other' },
@@ -177,25 +177,25 @@ it('attributes aggregate schedules to each profile without crossing explicit mac
 
   const { result } = renderHook(() => useAgentSidebarAttention(roster, []))
 
-  act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [running, failed]))
+  await act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [running, failed]))
   expect([...result.current.keys()].sort()).toEqual(['gateway-b', 'other'])
   expect(result.current.get('gateway-b')).toEqual({ kind: 'running', since: Date.parse('2026-11-10T09:00:00Z') })
   expect(result.current.get('other')).toEqual({ kind: 'failed' })
 
   // A concrete request remains authoritative even if a row's profile is absent or different.
-  act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000research'), [failed]))
+  await act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000research'), [failed]))
   expect([...result.current.entries()]).toEqual([['gateway-b', { kind: 'failed' }]])
 
   // An explicit local snapshot must not borrow the currently viewed remote connection.
-  act(() => commitCronJobsRequest(beginCronJobsRequest('\u0000all'), [running]))
+  await act(() => commitCronJobsRequest(beginCronJobsRequest('\u0000all'), [running]))
   expect([...result.current.keys()]).toEqual(['local'])
-  act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...failed, profile: undefined }]))
+  await act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...failed, profile: undefined }]))
   expect(result.current.size).toBe(0)
   act(() => setCronJobs([failed]))
   expect(result.current.size).toBe(0)
 })
 
-it('alerts on execution or delivery failure, but lets the current run supersede stale failures', () => {
+it('alerts on execution or delivery failure, but lets the current run supersede stale failures', async () => {
   const { result } = renderHook(() => useAgentSidebarAttention(agents, []))
   const job: CronJob = { id: 'schedule', enabled: true, profile: 'research' }
   const completed = { id: 'attempt', status: 'completed' }
@@ -211,7 +211,7 @@ it('alerts on execution or delivery failure, but lets the current run supersede 
   ]
 
   for (const failure of failures) {
-    act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...job, ...failure }]))
+    await act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...job, ...failure }]))
     expect([...result.current.entries()]).toEqual([['gateway-b', { kind: 'failed' }]])
   }
 
@@ -227,13 +227,13 @@ it('alerts on execution or delivery failure, but lets the current run supersede 
     { latest_execution: running },
     { latest_execution: { id: 'refused', status: 'failed' }, live_execution: running }
   ]) {
-    act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...job, ...stale, ...execution }]))
+    await act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...job, ...stale, ...execution }]))
     expect([...result.current.entries()]).toEqual([
       ['gateway-b', { kind: 'running', since: Date.parse(running.claimed_at) }]
     ])
   }
 
-  act(() =>
+  await act(() =>
     commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [
       { ...job, ...stale, latest_execution: { ...completed, delivery_outcome: 'delivered' } }
     ])
