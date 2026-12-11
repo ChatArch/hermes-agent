@@ -1498,7 +1498,7 @@ export function isDefaultBot(bot: Partial<RosterRow> | null | undefined): boolea
   )
 }
 
-export function newBotChat(bot: RosterRow) {
+export async function newBotChat(bot: RosterRow) {
   if (typeof host.newChat !== 'function') {
     host.notify?.({
       kind: 'error',
@@ -1523,7 +1523,7 @@ export function newBotChat(bot: RosterRow) {
 
   const ownerKey = botWorkspaceOwnerKey(bot)
   setBotsWorkspaceOwner(ownerKey, bot)
-  host.newChat(route, {
+  await host.newChat(route, {
     workspaceMode: 'bots',
     workspaceOwnerKey: ownerKey
   })

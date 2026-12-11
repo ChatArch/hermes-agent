@@ -13,6 +13,8 @@ beforeEach(() => notifyError.mockClear())
 it('keeps synchronous navigation immediate and forwards route options and history offsets', () => {
   const navigate = vi.fn() as unknown as NavigateFunction
 
+  navigateWithFeedback(navigate, '/settings')
+  expect(navigate).toHaveBeenLastCalledWith('/settings')
   navigateWithFeedback(navigate, '/settings', { replace: true })
   expect(navigate).toHaveBeenLastCalledWith('/settings', { replace: true })
   navigateWithFeedback(navigate, -1)

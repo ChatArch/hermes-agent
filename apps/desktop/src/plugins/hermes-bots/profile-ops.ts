@@ -601,6 +601,6 @@ export async function deleteBot(bot: RosterRow) {
     : activeOwner?.name === bot.name
 
   if (deletedOwnerIsActive && typeof host.newChat === 'function') {
-    host.newChat('default')
+    await host.newChat('default')
   }
 }

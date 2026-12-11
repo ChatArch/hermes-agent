@@ -422,7 +422,7 @@ export function BotRow({ bot, onDelete, onEdit, onGroup, onNewSection, showHandl
           onSelect={() => {
             saveSelectedRosterBot(bot)
             setBotsWorkspaceOwner(botWorkspaceOwnerKey(bot), bot)
-            newBotChat(bot)
+            void newBotChat(bot).catch(error => host.notifyError(error, b.bot.loadFailed))
           }}
         >
           {b.bot.newChatWith}

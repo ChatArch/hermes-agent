@@ -19,7 +19,8 @@ export function navigateWithFeedback(navigate: NavigateFunction, to: number | To
   const failed = (error: unknown) => notifyError(error, runtimeTranslations().errors.genericFailure)
 
   try {
-    const pending = typeof to === 'number' ? navigate(to) : navigate(to, options)
+    const pending =
+      typeof to === 'number' ? navigate(to) : options === undefined ? navigate(to) : navigate(to, options)
 
     if (pending) {
       void pending.catch(failed)
