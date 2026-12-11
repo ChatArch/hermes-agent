@@ -44,7 +44,7 @@ registerHooks({load(url, context, nextLoad) {
   return url === ${JSON.stringify(target)} ? {format:'module',source:'export class NsisTarget {}',shortCircuit:true} : nextLoad(url, context);
 }});
 `)
-    const refused = spawnSync(process.execPath, ['--import', changedDependency,
+    const refused = spawnSync(process.execPath, ['--import', pathToFileURL(changedDependency).href,
       '--import', new URL('./patch-electron-builder-nsis.mjs', import.meta.url).href, launcher], { encoding: 'utf8', timeout: 10000 })
     expect(refused.status).not.toBe(0)
     expect(refused.stderr).toContain('NSIS compiler invocation changed; revalidate')
