@@ -57,6 +57,10 @@ def env(tmp_path, monkeypatch):
     env.get_temp_dir = lambda: str(tmp_path)
     BaseEnvironment.__init__(env, cwd=str(tmp_path), timeout=60)
     env.host, env.user, env.port, env.key_path = "remote.example", "alice", 22, ""
+    env.identities_only = True
+    env.known_hosts_path = tmp_path / "known_hosts"
+    env.known_hosts_path.touch()
+    env.host_key_policy = ssh_env._normalize_host_key_policy("strict")
     env.control_socket = tmp_path / "control.sock"
     env._sync_manager = None
     env._pending_remote_kills = []
