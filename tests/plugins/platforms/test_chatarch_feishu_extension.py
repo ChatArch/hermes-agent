@@ -8,12 +8,15 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from gateway import platform_registry as registry_module
 from gateway.platform_registry import PlatformEntry, platform_registry
+from hermes_constants import get_hermes_home
 from gateway.platforms.base import SendResult
 from hermes_cli.plugins import PluginContext, PluginManager
 from hermes_cli.plugins_manifest import PluginManifest
@@ -347,3 +350,26 @@ def test_send_result_thread_metadata_is_an_additive_public_field():
     value = SendResult(True, "message")
     assert "thread_id" in asdict(value)
     assert value.message_id == "message" and value.thread_id is None
+
+
+@pytest.mark.parametrize("dependency_state", ["absent", "unselected", "disabled"])
+def test_cold_unrelated_home_does_not_import_the_feishu_companion(monkeypatch, caplog, dependency_state):
+    registry = type(platform_registry)()
+    monkeypatch.setattr(registry_module, "platform_registry", registry)
+    home = get_hermes_home()
+    if dependency_state != "absent":
+        dependency = home / "plugins" / "feishu"
+        dependency.mkdir(parents=True)
+        (dependency / "plugin.yaml").write_text("name: feishu\nversion: 2.0.1\nkind: platform\n", encoding="utf-8")
+        (dependency / "__init__.py").write_text("raise AssertionError('unselected Feishu imported')\n", encoding="utf-8")
+    disabled = "  disabled: [feishu]\n" if dependency_state == "disabled" else ""
+    (home / "config.yaml").write_text("plugins:\n  enabled: []\n" + disabled, encoding="utf-8")
+    manager = PluginManager()
+    with caplog.at_level(logging.WARNING, logger="hermes_cli.plugins"):
+        manager.discover_and_load()
+    companion = manager._plugins["platforms/chatarch_feishu"]
+    assert not companion.enabled and companion.module is None
+    assert companion.error is not None and "not auto-enabled" in companion.error
+    assert registry.get("feishu") is None
+    assert not [record for record in caplog.records if record.name == "hermes_cli.plugins"
+                and record.levelno >= logging.WARNING and "feishu" in record.getMessage().lower()]

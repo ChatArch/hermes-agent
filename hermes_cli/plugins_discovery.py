@@ -12,7 +12,7 @@ import importlib.metadata
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Mapping, Optional, Set
 
 from hermes_constants import get_hermes_home
 from hermes_cli.config import cfg_get
@@ -331,3 +331,53 @@ def gate_manifest(
             return _placeholder(error, logging.WARNING, "Refusing to load plugin '%s' — %s; run `hermes plugins remove`",
                                 error)
     return ManifestGate("load")
+
+
+def _missing_companion_dependencies(
+    manifest: PluginManifest, available: set[str], by_name: dict[str, str], keys: frozenset[str],
+) -> list[str]:
+    """Prerequisites absent from this discovery's selected winners, never disabled placeholders."""
+    missing = []
+    for dependency in manifest.requires_plugins:
+        dependency_id = dependency.get("id")
+        if not isinstance(dependency_id, str):
+            continue
+        resolved = dependency_id if dependency_id in keys else by_name.get(dependency_id)
+        if resolved not in available:
+            missing.append(dependency_id)
+    return missing
+
+
+def gate_manifests(
+    manifests: Mapping[str, PluginManifest], disabled: set[str], enabled: Optional[set[str]],
+) -> dict[str, ManifestGate]:
+    """Gate a discovery sweep, then select automatic bundled companions only with all prerequisites.
+
+    ``requires_plugins`` stays advisory for explicitly selected plugins. A bundled backend with
+    prerequisites is also offered automatically, but that implicit selection must follow the
+    prerequisites' selection, including transitive companions and explicit disables. Re-evaluated
+    on every discovery, so installing/enabling a dependency activates its companion in the same sweep.
+    """
+    keys = frozenset(manifests)
+    verdicts = {key: gate_manifest(manifest, disabled, enabled, keys) for key, manifest in manifests.items()}
+    automatic = {key for key, manifest in manifests.items()
+                 if manifest.source == "bundled" and manifest.kind == "backend" and manifest.requires_plugins
+                 and not plugin_listed(keyed_identity(key, manifest.name, keys), enabled)}
+    while True:
+        available = {key for key, verdict in verdicts.items() if verdict.action != "placeholder"}
+        by_name: dict[str, str] = {}
+        for key in sorted(available):
+            by_name.setdefault(manifests[key].name, key)
+        skipped = False
+        for key in sorted(automatic & available):
+            missing = _missing_companion_dependencies(manifests[key], available, by_name, keys)
+            if missing:
+                reason = ", ".join(missing)
+                verdicts[key] = ManifestGate(
+                    "placeholder", error=f"not auto-enabled: prerequisite plugins not enabled/installed: {reason}",
+                    log=(logging.DEBUG, "Skipping bundled companion plugin '%s' "
+                         "(prerequisites not enabled/installed: %s)", key, reason),
+                )
+                skipped = True
+        if not skipped:
+            return verdicts

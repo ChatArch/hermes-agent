@@ -44,7 +44,7 @@ from hermes_cli.plugins_manifest import (
 )
 from hermes_cli.plugins_discovery import (
     ENTRY_POINTS_GROUP, _get_disabled_plugins, _get_enabled_plugins, collect_directory_manifests,
-    discover_entrypoint_manifests, gate_manifest, plugin_discovery_suppressed, plugin_tree_signature,
+    ManifestGate, discover_entrypoint_manifests, gate_manifest, gate_manifests, plugin_discovery_suppressed, plugin_tree_signature,
     resolve_manifest_winners, scan_directory,
 )
 from hermes_cli.plugins_loader import (
@@ -635,7 +635,9 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         # bundled key from another directory (resolve_manifest_winners); gate the winners, then
         # load survivors in requires_plugins order (see resolve_plugin_load_order).
         winners = resolve_manifest_winners(manifests)
-        to_load = {k: m for k, m in winners.items() if self._gate_manifest(m, disabled, enabled, frozenset(winners))}
+        verdicts = gate_manifests(winners, disabled, enabled)
+        to_load = {k: m for k, m in winners.items()
+                   if self._gate_manifest(m, disabled, enabled, frozenset(winners), verdict=verdicts[k])}
         for lookup_key in resolve_plugin_load_order(to_load):
             manifest = to_load[lookup_key]
             self._warn_python_dependencies(manifest)
@@ -647,11 +649,12 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
 
     def _gate_manifest(
         self, manifest: PluginManifest, disabled: set[str], enabled: Optional[set[str]], keys=frozenset(),
+        *, verdict: Optional[ManifestGate] = None,
     ) -> bool:
         """Route one winning manifest per :func:`gate_manifest`: load now, defer, or record as
         skipped (introspection-only placeholder). Returns True only for plugins that go through the
         dependency-ordered load pass."""
-        verdict = gate_manifest(manifest, disabled, enabled, keys)
+        verdict = verdict or gate_manifest(manifest, disabled, enabled, keys)
         if manifest.kind == "platform" and verdict.action in {"load", "load_now", "defer"}:
             note_loaded_plugin_env(manifest)  # reload_env's known set, also after an in-process install
         if verdict.action == "load":
