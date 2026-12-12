@@ -12,7 +12,7 @@ import importlib.metadata
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Mapping, Optional, Set
 
 from hermes_constants import get_hermes_home
 from hermes_cli.config import cfg_get
@@ -22,7 +22,7 @@ from hermes_cli.plugins_manifest import (
     PluginManifest, _detect_kind_from_source, manifest_key, _resolve_module_source,
     parse_manifest_file, portable_plugin_manifest,
 )
-from hermes_cli.plugin_identity import BUNDLED_OWN_DISCOVERY, is_skipped_plugin_dir, manifest_identity, plugin_listed
+from hermes_cli.plugin_identity import BUNDLED_OWN_DISCOVERY, is_skipped_plugin_dir, keyed_identity, plugin_listed
 from hermes_cli.relay_plugin_cutover import LEGACY_RELAY_PLUGIN_KEYS, RELAY_PLUGINS_CONFIG_ENV
 
 logger = logging.getLogger("hermes_cli.plugins")
@@ -123,6 +123,16 @@ def _get_enabled_plugins() -> Optional[set]:
         return set(enabled) if isinstance(enabled, list) else None
     except Exception:
         return None
+
+
+def plugin_tree_signature() -> tuple:
+    """What decides which platform plugins the bound home loads: every user platform manifest
+    (added, removed, replaced, edited) and the ``plugins.enabled`` / ``plugins.disabled`` lists.
+    Stat-cheap, so a long-lived process compares it instead of loading its plugins again."""
+    from hermes_cli.config import platform_manifest_stamp
+    enabled = _get_enabled_plugins()
+    return (platform_manifest_stamp(), None if enabled is None else frozenset(enabled),
+            frozenset(_get_disabled_plugins()))
 
 
 def scan_directory(
@@ -249,18 +259,20 @@ def plugins_in_both_lists() -> list[str]:
     config read and name matching (path key, bare leaf, manifest name)."""
     winners = resolve_manifest_winners(collect_directory_manifests())
     disabled, enabled = _get_disabled_plugins(), _get_enabled_plugins()
-    return [key for key, manifest in winners.items() if gate_manifest(manifest, disabled, enabled).error == IN_BOTH_LISTS]
+    return [key for key, manifest in winners.items()
+            if gate_manifest(manifest, disabled, enabled, frozenset(winners)).error == IN_BOTH_LISTS]
 
 
 def gate_manifest(
-    manifest: PluginManifest, disabled: set[str], enabled: Optional[set[str]]
+    manifest: PluginManifest, disabled: set[str], enabled: Optional[set[str]], keys=frozenset(),
 ) -> ManifestGate:
     """Decide how one winning manifest is handled. Gate order matters: legacy relay refusal, explicit disable,
     category-owned kinds (exclusive / model-provider), bundled auto-loads (backend now, platform deferred),
-    then ``plugins.enabled`` opt-in (path-derived key or legacy bare name)."""
+    then ``plugins.enabled`` opt-in (path-derived key or legacy bare name). *keys* are every winner's registry
+    key: a list entry that is another winner's exact key never names this one by its manifest name."""
     lookup_key = manifest_key(manifest)
     # Key, manifest name and a left-core plugin's bundled keys: the one rule every list reader shares.
-    names = manifest_identity(manifest)
+    names = keyed_identity(lookup_key, manifest.name, keys)
 
     def _placeholder(error: Optional[str], level: int, message: str, *args, enabled: bool = False) -> ManifestGate:
         return ManifestGate("placeholder", enabled=enabled, error=error, log=(level, message, lookup_key, *args))
@@ -319,3 +331,53 @@ def gate_manifest(
             return _placeholder(error, logging.WARNING, "Refusing to load plugin '%s' — %s; run `hermes plugins remove`",
                                 error)
     return ManifestGate("load")
+
+
+def _missing_companion_dependencies(
+    manifest: PluginManifest, available: set[str], by_name: dict[str, str], keys: frozenset[str],
+) -> list[str]:
+    """Prerequisites absent from this discovery's selected winners, never disabled placeholders."""
+    missing = []
+    for dependency in manifest.requires_plugins:
+        dependency_id = dependency.get("id")
+        if not isinstance(dependency_id, str):
+            continue
+        resolved = dependency_id if dependency_id in keys else by_name.get(dependency_id)
+        if resolved not in available:
+            missing.append(dependency_id)
+    return missing
+
+
+def gate_manifests(
+    manifests: Mapping[str, PluginManifest], disabled: set[str], enabled: Optional[set[str]],
+) -> dict[str, ManifestGate]:
+    """Gate a discovery sweep, then select automatic bundled companions only with all prerequisites.
+
+    ``requires_plugins`` stays advisory for explicitly selected plugins. A bundled backend with
+    prerequisites is also offered automatically, but that implicit selection must follow the
+    prerequisites' selection, including transitive companions and explicit disables. Re-evaluated
+    on every discovery, so installing/enabling a dependency activates its companion in the same sweep.
+    """
+    keys = frozenset(manifests)
+    verdicts = {key: gate_manifest(manifest, disabled, enabled, keys) for key, manifest in manifests.items()}
+    automatic = {key for key, manifest in manifests.items()
+                 if manifest.source == "bundled" and manifest.kind == "backend" and manifest.requires_plugins
+                 and not plugin_listed(keyed_identity(key, manifest.name, keys), enabled)}
+    while True:
+        available = {key for key, verdict in verdicts.items() if verdict.action != "placeholder"}
+        by_name: dict[str, str] = {}
+        for key in sorted(available):
+            by_name.setdefault(manifests[key].name, key)
+        skipped = False
+        for key in sorted(automatic & available):
+            missing = _missing_companion_dependencies(manifests[key], available, by_name, keys)
+            if missing:
+                reason = ", ".join(missing)
+                verdicts[key] = ManifestGate(
+                    "placeholder", error=f"not auto-enabled: prerequisite plugins not enabled/installed: {reason}",
+                    log=(logging.DEBUG, "Skipping bundled companion plugin '%s' "
+                         "(prerequisites not enabled/installed: %s)", key, reason),
+                )
+                skipped = True
+        if not skipped:
+            return verdicts

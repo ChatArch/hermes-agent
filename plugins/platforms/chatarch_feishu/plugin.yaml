@@ -1,7 +1,7 @@
 name: chatarch-feishu
 label: ChatArch Feishu compatibility
-# An extension of an existing platform must load eagerly after its dependency;
-# kind: platform would defer it behind a different, unused platform name.
+# An automatic companion is selected only when its prerequisites are selected.
+# It then loads eagerly after Feishu; kind: platform would defer an unused name.
 kind: backend
 version: 0.1.0
 manifest_version: 2

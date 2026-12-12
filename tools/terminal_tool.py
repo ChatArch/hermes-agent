@@ -24,7 +24,6 @@ import re
 import json
 import logging
 import os
-import sys
 import time
 import threading
 import atexit
@@ -41,46 +40,32 @@ def _redact_terminal_error_text(value: Any) -> str:
     return redact_sensitive_text("" if value is None else str(value), force=True)
 
 
+from agent.delegation_context import is_delegated_child_context
 from tools.registry import tool_error
-from tools.terminal_tool_lifecycle import (
+from terminal_backends.lifecycle import (
     _call_in_flight, _cleanup_inactive_envs, _create_configured_env,
-    _evict_environment_for_task, cleanup_all_environments, ensure_task_env,
+    _evict_environment_for_task, cleanup_all_environments, drain_teardown_workers, ensure_task_env,
 )
-from gateway.session_context import get_session_env
 from gateway.ssh_switch_env import cached_env, projection_update_active, publish_env, retire_env, run_admitted
 from gateway.ssh_switch_state import assert_snapshot, route_from_context, runtime_config_snapshot
 from tools.terminal_tool_overrides import (
     _BACKEND_OVERRIDE_KEYS, _SESSION_ENV_KEY_SAFE_RE, _current_session_environment_key,
     _session_environment_key_from_raw, apply_task_env_overrides, evict_environments_for_keys,
 )
-from tools.terminal_tool_config import (
-    _is_container_backend, _is_host_cwd, _is_mounted_host_cwd, _is_unusable_container_cwd,
+from terminal_backends.config import (
+    _safe_parse_import_env, _is_container_backend, _is_host_cwd, _is_mounted_host_cwd, _is_unusable_container_cwd,
     _is_windows_drive_path, _parse_env_var, _plugin_env_flag, _quiet, _safe_getcwd, _tenv, _tenv_bool,
     _in_sandbox_home, coerce_ssh_remote_cwd, home_profile_name, profile_container_key,
     translate_mounted_host_path,
 )
-from tools.terminal_tool_backends import (
+from terminal_backends.docker_mount_guard import _docker_has_host_access, is_within_host_dir
+from terminal_backends.process_registry_results import promoted_foreground_result
+from terminal_backends.backends import (
     _REQUIREMENT_CHECKERS, _VERCEL_SANDBOX_DEFAULT_CWD, _check_plugin_requirements,
-    _record_unavailable_reason, terminal_backend_unavailable_reason,
+    _record_unavailable_reason, bound_env_type, task_env_type, terminal_backend_unavailable_reason,
 )
 # display_hermes_home imported lazily at call site (stale-module safety during hermes update)
 from tools.tool_backend_helpers import coerce_modal_mode, managed_nous_tools_enabled
-
-
-def _safe_parse_import_env(name: str, default: Any, converter, type_label: str):
-    """Parse a module-level numeric env var; a malformed value must never make
-    the module unloadable at import time (CLI, ACP, tests, tool discovery)."""
-    raw = os.getenv(name)
-    if raw is None or raw == "":
-        return default
-    try:
-        return converter(raw)
-    except (TypeError, ValueError):
-        logger.warning(
-            "Invalid value for %s: %r (expected %s). Falling back to %r.",
-            name, raw, type_label, default,
-        )
-        return default
 
 
 # Hard cap on foreground timeout; override via TERMINAL_MAX_FOREGROUND_TIMEOUT env var.
@@ -90,7 +75,7 @@ FOREGROUND_MAX_TIMEOUT = _safe_parse_import_env("TERMINAL_MAX_FOREGROUND_TIMEOUT
 # Approval / sudo-prompt UI callbacks (CLI registers prompt_toolkit-aware
 # ones). Thread-local so overlapping ACP sessions, each on its own executor
 # thread, can't stomp on each other (GHSA-qg5c-hvr5-hjgr). Gateway mode
-# resolves approvals via the per-session queue in tools.approval instead.
+# resolves approvals via the per-session queue in approval.gate instead.
 _callback_tls = threading.local()
 
 
@@ -134,41 +119,23 @@ def _container_profile() -> str:
     named profile stamps none on its own chats) is the launch profile's, so it keys that profile by name, like
     the profile's Desktop sessions and its session-less work (:func:`_sessionless_container_key`)."""
     from hermes_constants import get_hermes_home_override, profile_name_for_home
-    from tools.environments.local import _is_routed_home
+    from terminal_backends.local import _is_routed_home
 
     override = get_hermes_home_override()
     session = _current_session_profile()
     bound = profile_name_for_home(override) if override else None
-    if bound and (bound != session if session else _is_routed_home(override)):
+    if bound and (bound != session if session else (override is not None and _is_routed_home(override))):
         return bound
     return session or home_profile_name()
 
 
-from tools.approval import (
+from approval.context import get_current_session_key
+from gateway.session_context import get_session_env
+from utils import is_truthy_value
+from approval.gate import (
     check_all_command_guards as _check_all_guards_impl,
+    check_preconfirmed_command_guards as _check_preconfirmed_guards,
 )
-
-
-def _docker_volume_uses_host_path(volume_spec: str) -> bool:
-    """Return True when a docker volume spec bind-mounts a host path."""
-    if not isinstance(volume_spec, str):
-        return False
-    vol = volume_spec.strip()
-    return bool(vol) and (
-        vol.startswith(("/", "~", "./", "../")) or
-        (len(vol) >= 3 and vol[1] == ":" and vol[2] in ("/", "\\"))
-    )
-
-
-def _docker_has_host_access(config: dict[str, Any]) -> bool:
-    """Return True when a Docker sandbox exposes host paths through bind mounts."""
-    if config.get("env_type") != "docker":
-        return False
-    # With the flag on, a session's own workspace is bound at /workspace even when the launch dir
-    # is not (a backend launched under /root has no config host_cwd): never assume an empty sandbox.
-    if config.get("docker_mount_cwd_to_workspace"):
-        return True
-    return any(_docker_volume_uses_host_path(vol) for vol in config.get("docker_volumes", []))
 
 
 def _check_all_guards(command: str, env_type: str,
@@ -179,7 +146,7 @@ def _check_all_guards(command: str, env_type: str,
                                   has_host_access=has_host_access)
 
 
-from tools.environments.base import EnvironmentConnectionError
+from terminal_backends.environment import EnvironmentConnectionError
 
 
 # Tool description for LLM
@@ -187,7 +154,7 @@ TERMINAL_TOOL_DESCRIPTION = """Run shell commands on the OS/shell/backend named 
 
 Foreground (default) returns when done; to wait a fixed time, sleep in the foreground, never a background or polling loop. Health-check background servers separately; use process_manage for jobs. Trust the result's "cwd" after a cd."""
 
-# Appended by model_tools._rewrite_terminal only when the session has the tools they name: a
+# Appended by tools.schemas._rewrite_terminal only when the session has the tools they name: a
 # terminal-only session must not be told to avoid its only file route. Kept last in the description
 # on purpose (live A/B: the same redirect near the top barely moved Opus off cat/grep).
 TERMINAL_FILE_TOOLS_HINT = " Do not use it to read, search or edit text files (cat, head, tail, sed -n, grep, find, sed -i, echo >, heredocs): read_file, search_files, patch and write_file do that and are tracked"
@@ -240,7 +207,7 @@ def _maybe_reap_docker_orphans(container_config: dict[str, Any]) -> None:
     max_age = max(60, lifetime) * 2
 
     try:
-        from tools.environments.docker import reap_orphan_containers, _container_identity
+        from terminal_backends.docker import reap_orphan_containers, _container_identity
     except ImportError:
         return
     # Never fail the env-creation path because of a janitor problem.
@@ -281,6 +248,40 @@ def _cwd_record_key(session_key: Optional[str]) -> str:
     direct = _task_env_overrides.get(_qualify_task_key(raw)) or {}
     # Only projections explicitly owned by SSH Mode alias their raw/session cwd.
     return _qualify_task_key(str(direct.get("_ssh_switch_scope") or raw))
+
+
+def session_cwd_key(task_id: Optional[str]) -> str:
+    """The key the CALLING session's cwd record lives under, for a tool call carrying *task_id*.
+
+    The session key bound to the turn when there is one: a gateway chat's key outlives the
+    turn's ``task_id`` (the session id, which rotates), and the gateway saves and restores the
+    record under it. Else the ``task_id`` (one-shot runs, sessions whose key is their task id).
+    A task bound to the user's computer (``device``) is keyed by its own task id, always.
+    A delegated child inherits its parent's session key (approvals, completion routing) but its
+    directory is its own, and siblings share that key, so its record stays under its task id.
+    So does a cron run's: one the model starts from a chat carries that chat's key (its
+    approvals), not its directory.
+
+    Only a tool's own lookup goes through here (:func:`tool_session_cwd`, the terminal's record):
+    the accessors below act on exactly the key they are given, so code that names another
+    session's record (a session move, a workspace unbind, a parent seeding its child) cannot
+    reach the caller's.
+    """
+    if task_id and bound_env_type(resolve_task_overrides(task_id)):
+        # A task bound to another machine (``device``: the user's computer) keeps its own record: the
+        # session key is the agent machine's, and a ``cd`` there must never move this machine's cwd.
+        return task_id
+    session_key = get_current_session_key(default="")
+    if is_delegated_child_context() or is_truthy_value(get_session_env("HERMES_CRON_SESSION", "")):
+        return task_id or session_key
+    return session_key or task_id or ""
+
+
+def tool_session_cwd(task_id: Optional[str]) -> Optional[str]:
+    """Recorded cwd of the session making a tool call, or None: where its terminal's last ``cd``
+    left it. Every tool that resolves a directory for the calling session reads it here, so a
+    script and a relative file path follow the terminal."""
+    return get_session_cwd(session_cwd_key(task_id))
 
 
 def record_session_cwd(session_key: Optional[str], cwd: Optional[str]) -> None:
@@ -328,6 +329,10 @@ def _sanitize_cwd_for_live_env(env: Any, new_cwd: str) -> Optional[str]:
     new_cwd = coerce_ssh_remote_cwd(new_cwd, env_type)
     if not env_type or not _is_container_backend(env_type):
         return new_cwd
+    if _under_refused_host_cwd(new_cwd, env):
+        # The Docker backend declined to bind this host dir: nothing under it is visible in the
+        # container, and /srv-style paths miss the host-prefix heuristic below.
+        return None
     host_mount = getattr(env, "host_cwd", None)
     mounted = host_mount if isinstance(host_mount, str) and host_mount else None
     # Mount equality before the prefix heuristic. /mnt and /srv are absolute,
@@ -359,7 +364,6 @@ def evict_task_environment(task_id: str, *, environment_keys: Optional[set[str]]
     else:
         keys = {key for key in environment_keys if key}
     evict_environments_for_keys(task_id, keys, _active_environments, _last_activity, _env_lock)
-
 
 
 def register_task_env_overrides(task_id: str, overrides: dict[str, Any]):
@@ -410,7 +414,7 @@ def register_task_env_overrides(task_id: str, overrides: dict[str, Any]):
         # Live env may be cached under the raw task_id (per-session surfaces)
         # or the collapsed container id (isolation-keyed rollouts); try both so
         # a CWD-only override (which collapses to "default") still finds it.
-        from tools.environments.sandbox_scope import hosted_scope
+        from terminal_backends.hosted_scope import hosted_scope
         container_id = _resolve_container_task_id(task_id)
         session_container_id = _session_environment_key_from_raw(task_id)
         canonical_session_id = _qualify_task_key(f"session:{task_id}")
@@ -492,7 +496,6 @@ def _has_isolation_overrides(task_id: Optional[str]) -> bool:
     return bool(overrides and any(_is_isolation_override_key(str(key)) for key in overrides))
 
 
-
 @dataclass(frozen=True)
 class _SessionScope:
     """Backend identity + scoping predicates for one call, read once.
@@ -559,7 +562,7 @@ def _routed_home_task_key(profile_scoped: bool) -> Optional[str]:
     container instead of a second one per home path.
     """
     from hermes_constants import get_hermes_home_override, profile_name_for_home
-    from tools.environments.local import _is_routed_home
+    from terminal_backends.local import _is_routed_home
 
     override = get_hermes_home_override()
     if not override or not _is_routed_home(override):
@@ -582,7 +585,7 @@ def _sessionless_container_key(profile_scoped: bool) -> str:
     ``HERMES_HOME`` and clear session vars, so they are not a routed override;
     without this they collapsed onto ``default`` and missed the profile sandbox.
     The default profile, non-persistent backends, and a home outside the Hermes
-    root stay ``default`` (:func:`~tools.terminal_tool_config.home_profile_name` names the profile).
+    root stay ``default`` (:func:`~terminal_backends.config.home_profile_name` names the profile).
     """
     routed = _routed_home_task_key(profile_scoped)
     if routed:
@@ -601,38 +604,21 @@ def _qualify_task_key(key: str) -> str:
     qualifies with its sandbox key, so two agents' identical task ids never share a record. CLI and
     single-profile gateways (no routed home) keep the historical raw key.
     """
-    from tools.environments.sandbox_scope import current_sandbox_key
+    from terminal_backends.hosted_scope import current_sandbox_key
     scope = current_sandbox_key() or _routed_home_task_key(profile_scoped=True)
     return f"{scope}:{key}" if scope else key
 
 
 def _resolve_container_task_id(task_id: Optional[str]) -> str:
-    """Map a tool-call ``task_id`` to the ``_active_environments`` key. Order matters —
-    earlier branches are authoritative where they apply:
-
-    1. Image/``env_type`` overrides (RL/benchmark rollouts) key their own sandbox;
-       CWD-only overrides (ACP workspace tracking) are NOT isolation signals.
-    2. Per-session isolation (docker + ``container_persistent: false``): each
-       session's task_id is its own key (a fresh chat gets a fresh sandbox with only
-       ITS mounts); delegate_task children follow the alias registry to the parent.
-       Routed profiles qualify the key (:func:`_qualify_task_key`, #123989).
-    3. Session key present (WebUI per-session, gateway per-message): persistent
-       Docker is PROFILE-scoped — ``shared:<key>`` opt-in, else ``profile:<name>``
-       (a session naming no profile takes the process home's), with the default
-       profile staying literally ``"default"`` so CLI and
-       default-profile gateway sessions share ONE container; other backends key
-       ``session:<key>`` so switching profiles can't reuse another profile's
-       SSHEnvironment on the wrong host.
-    4. No session key (CLI, cron, kanban workers): ``shared:<key>`` when opted in
-       (else a CLI run of a keyed profile would split from its gateway sessions); a
-       routed multiplexed profile keys its own home; persistent Docker on a
-       named-profile process reuses ``profile:<name>`` (same sandbox as that
-       profile's session-bound work); else ``"default"``.
-
-    A hosted scope overrides all four: its key is the agent's sandbox identity
-    (``tools.environments.sandbox_scope``), whatever task id the call carries.
+    """Resolve execution-cache identity in authoritative order.
+    Hosted scopes always use their sandbox; image/backend overrides isolate task IDs.
+    Per-session Docker follows parent aliases and qualifies routed profiles.
+    Other session backends use qualified session keys, preventing cross-profile SSH reuse.
+    Persistent Docker uses explicit shared keys or profile/workspace keys.
+    Sessionless work keeps routed/named profiles separate, otherwise using "default".
+    A cwd-only registration never creates an isolation boundary.
     """
-    from tools.environments.sandbox_scope import current_sandbox_key
+    from terminal_backends.hosted_scope import current_sandbox_key
     hosted_key = current_sandbox_key()
     if hosted_key:
         return hosted_key
@@ -711,19 +697,11 @@ def _workspace_container_key(base: str, task_id: Optional[str]) -> str:
 
 
 def resolve_task_overrides(task_id: Optional[str]) -> dict[str, Any]:
-    """Return the env overrides for *task_id*, raw key first then resolved key.
-
-    ``register_task_env_overrides`` writes under the *raw* task/session id.  The
-    resolved environment key may be a hard-isolated raw task id, a backend-safe
-    session key (``session-<slug>-<hash>``), or the historical ``default`` key for
-    non-session CLI work.  Callers that need overrides (terminal command setup,
-    file-tool cwd resolution, code_execution backend selection) must therefore
-    read the raw id FIRST and only fall back to the resolved environment id, or
-    the originating session's override can be silently dropped. This is the
-    single source of that lookup so the terminal, file, and code layers can't
-    drift apart.
+    """Read raw task/session overrides before resolved environment keys.
+    CWD-only registrations must survive when environment keys collapse. Terminal, file
+    and execute_code consumers share this lookup and its managed-SSH route fences.
     """
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
     raw = task_id or "default"
     if hosted_scope() is not None:
         # The collapsed id is the agent's bare sandbox key, which only an unscoped registration
@@ -777,20 +755,58 @@ def _select_image(env_type: str, overrides: dict[str, Any], config: dict[str, An
     return overrides.get(key) or config[key]
 
 
-def _lookup_active_env(effective_task_id: str, task_id: Optional[str]):
-    """Return the cached env for the collapsed id, else for the raw task_id, else None.
+def _task_backends(env_type: str, overrides: dict[str, Any]) -> frozenset[str]:
+    """Backends a cached env may run on for a call planned on *env_type*: that one, plus an
+    ``env_type`` the task registered for itself (an RL/benchmark rollout's own sandbox)."""
+    declared = overrides.get("env_type")
+    return frozenset({env_type, declared} if isinstance(declared, str) and declared else {env_type})
+
+
+def _planned_backends(task_id: Optional[str]) -> frozenset[str]:
+    """:func:`_task_backends` for *task_id* under the terminal policy bound for this call."""
+    overrides = resolve_task_overrides(task_id)
+    return _task_backends(task_env_type(_get_env_config(), overrides), overrides)
+
+
+def _cached_env_on_backend(key: Optional[str], backends: frozenset[str]) -> Any:
+    """The env cached under *key* when it runs on one of *backends*, else None. Caller holds
+    ``_env_lock``.
+
+    The cache key comes from the session/profile context while the backend comes from the
+    terminal policy bound for the call, so an env created under one policy can sit under the key
+    another policy resolves to (a local env under a key an ssh-configured profile also maps to).
+    Such an env is never handed out: the caller creates the planned backend's env and stores it
+    under the key. The displaced env is not torn down here, as a caller already holding it may
+    still be running in it; it is cleaned up when its last reference goes
+    (``BaseEnvironment.__del__``). An env without a ``str`` ``env_type`` tag (a ``__slots__``
+    plugin provider) cannot be compared and is reused as before.
+    """
+    env = _active_environments.get(key) if key else None
+    tag = getattr(env, "env_type", None)
+    if key and isinstance(tag, str) and tag not in backends:
+        logger.info("Not reusing the %s environment cached under %s: this call resolves to %s",
+                    tag, key[:16], "/".join(sorted(backends)))
+        return None
+    return env
+
+
+def _lookup_active_env(effective_task_id: str, task_id: Optional[str], backends: frozenset[str]):
+    """Return the cached env on one of *backends* for the collapsed id, else for the raw task_id,
+    else None.
 
     Caller holds ``_env_lock``. Per-session surfaces (ACP/gateway/dashboard)
     with a CWD-only override collapse to ``"default"`` for container sharing,
     yet an env may already be cached under the originating task_id; honor it
     instead of spawning a duplicate. Refreshes ``_last_activity`` on a hit. A hosted scope reads
-    only its sandbox key and is refused anything but its own sandbox there.
+    only its sandbox key and is refused anything but its own sandbox there. An env on another
+    backend is passed over (:func:`_cached_env_on_backend`).
     """
-    from tools.environments.sandbox_scope import admit_env, hosted_scope
+    from terminal_backends.hosted_scope import admit_env, hosted_scope
     for key in (effective_task_id, task_id) if hosted_scope() is None else (effective_task_id,):
-        if key and key in _active_environments:
+        env = _cached_env_on_backend(key, backends)
+        if key and env is not None:
             _last_activity[key] = time.time()
-            return admit_env(_active_environments[key])
+            return admit_env(env)
     return None
 
 
@@ -892,7 +908,7 @@ def _ensure_terminal_env_bridged() -> None:
 
     terminal_tool reads ALL terminal settings from os.environ (TERMINAL_*). See #61115, #65696.
     """
-    from tools.terminal_scope import get_terminal_scope
+    from terminal_backends.terminal_scope import get_terminal_scope
 
     if get_terminal_scope() is not None:
         return
@@ -943,7 +959,7 @@ def _resolve_config_cwd(env_type: str, mount_docker_cwd: bool) -> tuple:
     default_cwd = _backend_default_cwd(env_type)
     cwd = _tenv("TERMINAL_CWD", default_cwd)
     from hermes_cli.config import _is_ssh_remote_tilde_cwd
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
     # The backend's own default is an in-sandbox path: its ``~`` is the sandbox home, not ours. So is a
     # hosted scope's ``~``: it names that agent's sandbox home, never this host's HOME.
     if cwd and cwd != default_cwd and not _is_ssh_remote_tilde_cwd(env_type, cwd) and hosted_scope() is None:
@@ -1057,7 +1073,6 @@ def _get_env_config() -> dict[str, Any]:
     }
 
 
-
 def _cleanup_thread_worker():
     """Background thread worker that periodically cleans up inactive environments."""
     while _cleanup_running:
@@ -1107,10 +1122,7 @@ def _atexit_cleanup():
             if wait_fn is not None:
                 with _quiet("wait_for_cleanup raised on exit"):  # never block shutdown on a bad backend
                     wait_fn(timeout=15.0)
-    # Workers of envs the idle reaper already detached are not in the registry (#86317).
-    if "tools.environments.docker" in sys.modules:
-        with _quiet("teardown drain raised on exit"):
-            sys.modules["tools.environments.docker"].DockerEnvironment.wait_for_all_teardowns(timeout=15.0)
+    drain_teardown_workers()
 
 atexit.register(_atexit_cleanup)
 
@@ -1142,6 +1154,13 @@ def _resolve_notification_flag_conflict(*, notify_on_complete: bool, watch_patte
             "these two flags produce duplicate notifications when combined"
         )
     return watch_patterns, ""
+
+
+def _under_refused_host_cwd(path: str, env) -> bool:
+    """True when *path* is, or is under, the host cwd the Docker backend declined to bind (both sides
+    resolved, so a symlink alias or ``..`` into it counts and a ``..`` out of it does not)."""
+    refused = getattr(env, "refused_host_cwd", None) if env is not None else None
+    return isinstance(path, str) and isinstance(refused, str) and is_within_host_dir(path, refused)
 
 
 def _rewrite_via_env_mount(path: str, env) -> str | None:
@@ -1213,7 +1232,16 @@ def _resolve_command_cwd(
     if workdir:
         return coerce_ssh_remote_cwd(_container_visible_cwd(workdir, env_type, env), env_type)
     recorded = get_session_cwd(session_key)
-    if recorded and _is_container_backend(env_type) and _is_unusable_container_cwd(
+    if env_type and _is_container_backend(env_type) and _under_refused_host_cwd(default_cwd, env):
+        # A plan default at or under the unmounted host dir: use the container's own /workspace,
+        # the same cwd the Docker backend starts in for it.
+        default_cwd = "/workspace"
+    if recorded and env_type and _is_container_backend(env_type) and _under_refused_host_cwd(recorded, env):
+        # A refused host cwd can reach env.cwd only when the container itself reports that spelling.
+        if recorded == getattr(env, "cwd", None):
+            return recorded
+        return _container_visible_default(default_cwd, env_type, env)
+    if recorded and env_type and _is_container_backend(env_type) and _is_unusable_container_cwd(
         recorded, mounted_host=mounted_host
     ) and not _in_sandbox_home(recorded, env):
         visible = _container_visible_cwd(recorded, env_type, env)
@@ -1251,7 +1279,7 @@ def _fatal_error_json(e: BaseException) -> str:
     in it), so both fields are force-redacted before reaching the model.
     """
     import traceback
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
     tb_str = traceback.format_exc()
     logger.error("terminal_tool exception:\n%s", tb_str)
     body = {
@@ -1281,7 +1309,7 @@ class _ApprovalVerdict:
     """Outcome of the pre-exec guard pass.
 
     ``note`` is the audit note attached to the result. ``approved_run`` is True
-    when the user explicitly approved (or pre-confirmed via ``force``); it drives
+    when a human approved it or its caller vetted it via ``force``; it drives
     the clean-interrupt-slate clear before ``env.execute`` so an approved command
     can't be SIGINT-killed by a bit that landed during the approval-wait.
     """
@@ -1290,12 +1318,17 @@ class _ApprovalVerdict:
 
 
 def _run_approval_guards(command: str, env_type: str, config: dict[str, Any], *, force: bool) -> _ApprovalVerdict:
-    """Run the command guards; ``force`` skips them entirely.
+    """Run the command guards; ``force`` skips the approval layers but not the floor
+    (``check_preconfirmed_command_guards``).
     Raises :class:`_Rejected` when the command may not run (denied, or pending
     gateway approval)."""
+    has_host_access = _docker_has_host_access(config)
     if force:
-        return _ApprovalVerdict(approved_run=True)
-    approval = _check_all_guards(command, env_type, has_host_access=_docker_has_host_access(config))
+        approval = _check_preconfirmed_guards(command, env_type, has_host_access=has_host_access)
+        if approval["approved"]:
+            return _ApprovalVerdict(approved_run=True)
+    else:
+        approval = _check_all_guards(command, env_type, has_host_access=has_host_access)
     if not approval["approved"]:
         if approval.get("status") == "pending_approval":  # gateway ask mode
             raise _Rejected(_error_json(
@@ -1323,7 +1356,7 @@ def _run_approval_guards(command: str, env_type: str, config: dict[str, Any], *,
     if approval.get("smart_approved"):
         return _ApprovalVerdict(note=f"Command was flagged ({desc}) and auto-approved by smart approval.")
     if approval.get("pre_approved"):
-        from tools.approval_provenance import preapproval_note
+        from approval.provenance import preapproval_note
         return _ApprovalVerdict(note=preapproval_note(approval["pre_approved"]))
     return _ApprovalVerdict()
 
@@ -1338,6 +1371,8 @@ class _ExecPlan:
     cwd: str
     host_cwd: Optional[str]
     effective_timeout: int
+    # Backends a cached env under ``effective_task_id`` may run on (:func:`_task_backends`).
+    backends: frozenset[str]
     # Set when a foreground call asked for more than FOREGROUND_MAX_TIMEOUT and was promoted to a
     # tracked background process instead of being refused (the requested seconds, for the note).
     promoted_from_foreground_timeout: Optional[int] = None
@@ -1345,14 +1380,6 @@ class _ExecPlan:
     # Set when a foreground `cmd &` (the trailing `&` its only backgrounding) is run as
     # terminal(command="cmd", background=true) instead of being refused: the command to run.
     auto_background_command: Optional[str] = None
-
-
-_PROMOTED_NOTE = (
-    "Requested foreground timeout {requested}s exceeds the {cap}s cap, so this command was started as a "
-    "tracked background process with notify_on_complete=true instead of being refused. Do NOT re-run it. "
-    "Its completion (exit code + output tail) arrives as a notification; poll with "
-    "process_manage(action=\"poll\", session_id=...) if you need it sooner."
-)
 
 
 def _plan_execution(
@@ -1373,14 +1400,14 @@ def _plan_execution(
 
     overrides = {} if _host_local else resolve_task_overrides(task_id)
     config, route_snapshot = runtime_config_snapshot(task_id, overrides, _get_env_config())
-    env_type = "local" if _host_local else config["env_type"]
+    env_type = "local" if _host_local else task_env_type(config, overrides)
 
     # Fail closed under a refusal scope: the routed profile's terminal
     # policy could not be resolved, so running with the launch process's
     # ambient policy is forbidden.
     # See #68559.
     if not _host_local:
-        from tools.terminal_scope import enforce_no_refusal
+        from terminal_backends.terminal_scope import enforce_no_refusal
 
         enforce_no_refusal()
 
@@ -1390,9 +1417,6 @@ def _plan_execution(
         # the configured Docker/SSH backend; keep their env cache separate.
         effective_task_id = f"host-local-{effective_task_id}"
 
-    # Per-task overrides (RL/benchmark envs, ACP workspace cwd) win over
-    # the global env-var config; ``resolve_task_overrides`` reads the raw
-    # task id first, then the collapsed container id.
     image = _select_image(env_type, overrides, config)
 
     cwd = coerce_ssh_remote_cwd(
@@ -1444,31 +1468,15 @@ def _plan_execution(
     return _ExecPlan(
         config=config, env_type=env_type, effective_task_id=effective_task_id,
         image=image, cwd=cwd, host_cwd=host_cwd, effective_timeout=timeout or config["timeout"],
+        backends=frozenset({env_type}) if _host_local else _task_backends(env_type, overrides),
         promoted_from_foreground_timeout=promoted, auto_background_command=auto_bg,
         ssh_route_snapshot=route_snapshot,
     )
 
 
-_PROMOTED_NOTE_POLL_ONLY = (
-    "Requested foreground timeout {requested}s exceeds the {cap}s cap, so this command was started as a "
-    "tracked background process instead of being refused. Do NOT re-run it. This session cannot receive "
-    "completion notifications, so poll it with process_manage(action=\"poll\", session_id=...) until it exits."
-)
-
-
 def _with_promoted_note(result_json: str, requested_timeout: int) -> str:
-    """Attach the foreground->background promotion note to a spawn result (unchanged on error). The
-    note only promises a notification when the spawn actually kept notify_on_complete (finite sessions
-    such as one-shot runners cannot route one back; the spawn already said so and cleared the flag)."""
-    try:
-        data = json.loads(result_json)
-    except (TypeError, ValueError):
-        return result_json
-    if not isinstance(data, dict) or data.get("error"):
-        return result_json
-    template = _PROMOTED_NOTE if data.get("notify_on_complete") else _PROMOTED_NOTE_POLL_ONLY
-    data["promoted_from_foreground"] = template.format(requested=requested_timeout, cap=FOREGROUND_MAX_TIMEOUT)
-    return json.dumps(data, ensure_ascii=False)
+    """Bind the tool's current timeout policy to the shared process-result renderer."""
+    return promoted_foreground_result(result_json, requested_timeout, FOREGROUND_MAX_TIMEOUT)
 
 
 def _acquire_env(plan: _ExecPlan, task_id: Optional[str]) -> Any:
@@ -1487,7 +1495,7 @@ def _acquire_env(plan: _ExecPlan, task_id: Optional[str]) -> Any:
         if snapshot is not None:
             return cached_env(snapshot, _active_environments, _last_activity, _env_lock, (eff, task_id))
         with _env_lock:
-            return _lookup_active_env(eff, task_id)
+            return _lookup_active_env(eff, task_id, plan.backends)
 
     env: Any = current_env()
     if env is not None:
@@ -1607,7 +1615,7 @@ def _refuse_missing_local_workdir(workdir: str, env: Any) -> None:
     """An explicit ``workdir`` the model named is never swapped for a parent: a typo would run
     ``rm -f ./*`` one level up. Only a cwd the session inherited falls back (``_usable_cwd``);
     sandbox wrappers refuse it themselves (``execute(allow_cwd_fallback=False)``)."""
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
     if not isinstance(env, LocalEnvironment):
         return
     _, fallback = env._usable_cwd(workdir)
@@ -1694,8 +1702,9 @@ def terminal_tool(
 ) -> str:
     """Execute *command* in the configured terminal environment; returns a JSON string.
 
-    ``force`` (internal, not in the model schema) skips the dangerous-command
-    check after the user confirmed. ``workdir`` is per-command and never
+    ``force`` (internal, not in the model schema) marks a command its caller already
+    vetted: it skips the approval layers, never the floor.
+    ``workdir`` is per-command and never
     recorded as the session cwd. ``pty`` applies to the local backend only.
     ``notify_on_complete`` and ``watch_patterns`` are mutually exclusive
     background-only flags: on conflict watch_patterns is dropped. watch_patterns
@@ -1726,23 +1735,14 @@ def terminal_tool(
             command, background = auto_bg, True
         env = _acquire_env(plan, task_id)
         # _lookup_active_env stamps whichever of the two keys holds the env.
-        from tools.environments.base import shell_state_scope
+        from terminal_backends.environment import shell_state_scope
         with _call_in_flight(plan.effective_task_id, task_id), shell_state_scope(_shell_state_chain(task_id)):
             env_type, cwd, effective_task_id = plan.env_type, plan.cwd, plan.effective_task_id
 
-            # Session key for cwd records: the contextvar doesn't cross tool-worker
-            # threads, so fall back to the raw task_id (the top-level agent's
-            # session_key) as a stable anchor.
-            from tools.approval import get_current_session_key
-
+            # The turn's session key (approvals, process ownership), else the raw task_id where
+            # no session is bound.
             session_key = get_current_session_key(default="") or (task_id or "")
-            # A delegated child inherits its parent's session key (approvals, completion routing),
-            # but its cwd is its own: seed_workspace records it under the child's task id, and
-            # sibling children share the parent's key, so reading cwd by that key runs one child
-            # in another's directory (its isolation worktree).
-            from agent.delegation_context import is_delegated_child_context
-
-            cwd_key = (task_id or session_key) if is_delegated_child_context() else session_key
+            cwd_key = session_cwd_key(task_id)
 
             # The supervised-gateway identity probe ends in a kernel process query
             # (psutil create_time) that has wedged for the better part of an hour on
@@ -1776,7 +1776,7 @@ def terminal_tool(
                     status="error",
                 ))
             # Pre-exec security checks (floors + dangerous command detection);
-            # force=True means the user already confirmed.
+            # force: the caller already vetted the command; the floor still runs.
             verdict = _run_approval_guards(command, env_type, plan.config, force=force)
             assert_snapshot(getattr(plan, "ssh_route_snapshot", None))
             pty_disabled = pty and _command_requires_pipe_stdin(command)

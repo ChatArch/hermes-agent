@@ -18,6 +18,7 @@ import os
 import sys
 import threading
 import traceback
+from typing import Protocol, TypeVar, cast
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,17 @@ _state = {'mode': None}
 _records: list = []
 _warned: set = set()
 _lock = threading.Lock()
+
+
+_Method = TypeVar('_Method')
+
+
+class _GuardedMethod(Protocol[_Method]):
+    __wrapped__: _Method
+
+
+def _wrapped_original(method: _Method) -> _Method:
+    return cast(_GuardedMethod[_Method], method).__wrapped__
 
 
 class LoopSessionDBCall(RuntimeError):
@@ -111,8 +123,8 @@ def uninstall():
     """Restore the unwrapped methods (tests)."""
     from persistence.sqlite._holder import StoreHolder
     if getattr(StoreHolder, '_loop_guard_installed', False):
-        StoreHolder._read_ctx = StoreHolder._read_ctx.__wrapped__
-        StoreHolder._execute_write = StoreHolder._execute_write.__wrapped__
+        StoreHolder._read_ctx = _wrapped_original(StoreHolder._read_ctx)
+        StoreHolder._execute_write = _wrapped_original(StoreHolder._execute_write)
         StoreHolder._loop_guard_installed = False
     _state['mode'] = None
     clear()

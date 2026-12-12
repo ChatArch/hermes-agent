@@ -9,7 +9,7 @@ from typing import Any, Optional
 
 from gateway.session_context import get_session_env
 from gateway.ssh_switch_env import projection_update_active, retire_env
-from tools.terminal_tool_config import _is_container_backend, _is_unusable_container_cwd
+from terminal_backends.config import _is_container_backend, _is_unusable_container_cwd
 
 logger = logging.getLogger(__name__)
 

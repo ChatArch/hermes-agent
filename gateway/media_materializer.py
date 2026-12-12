@@ -137,7 +137,7 @@ def _candidate_task_ids(task_id: str, fallback_task_ids: tuple[str, ...]) -> tup
 
 def _active_materialization_env(task_ids: tuple[str, ...]) -> Any | None:
     try:
-        from tools.terminal_tool_lifecycle import get_active_env
+        from terminal_backends.lifecycle import get_active_env
     except Exception:
         logger.debug("Remote MEDIA active environment lookup unavailable", exc_info=True)
         return None

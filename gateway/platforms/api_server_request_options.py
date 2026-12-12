@@ -1,13 +1,30 @@
-"""Per-request ``model_options`` decoding, lifted from ``platforms/api_server.py``.
+"""Per-request scalar and ``model_options`` decoding for ``platforms/api_server.py``.
 
-Keeps the api_server facade under its frozen line cap (root AGENTS.md god-file
-guidance: move code into a topical sibling). ``api_server.py`` re-exports
-``_request_service_tier`` and ``_request_reasoning_config`` so existing importers
-are unaffected; the helpers those two read stay in the facade and are imported
-lazily (call time) to avoid an import cycle.
+The adapter re-exports these helpers for existing callers. Model-option helpers read
+its configurable request defaults at call time, preserving the facade's patch surface
+without a module-level import cycle.
 """
 
 from typing import Any, Dict, Optional
+
+
+_TRUE_REQUEST_BOOL_STRINGS = frozenset({"1", "true", "yes", "on"})
+_FALSE_REQUEST_BOOL_STRINGS = frozenset({"0", "false", "no", "off"})
+
+
+def _coerce_request_bool(value: Any, default: bool = False) -> bool:
+    """Normalize boolean-like payload values; only explicit bool-ish scalars count (some
+    frontends send ``"false"`` for ``stream``, which is truthy), else ``default``."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in _TRUE_REQUEST_BOOL_STRINGS:
+            return True
+        return False if normalized in _FALSE_REQUEST_BOOL_STRINGS else default
+    return bool(value) if isinstance(value, (int, float)) else default
 
 
 def _request_reasoning_config(model_options: Any) -> Optional[dict[str, Any]]:

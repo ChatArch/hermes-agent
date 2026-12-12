@@ -956,11 +956,11 @@ def restore_interrupted_pull(project_root: Path | None = None, *, after_failure:
     """
     try:
         root = _project_root() if project_root is None else project_root
+        if _pytest_owns_live_checkout(root):
+            return False
         marker = interrupted_pull_marker(root)
         if not marker.is_file() and not (Path(root) / ZIP_SWAP_JOURNAL).is_file():
             return False  # fast path: nothing to repair, no lock taken
-        if _pytest_owns_live_checkout(root):
-            return False
         # A live `hermes update` (or its build/completion/git, after its updater died) owns the
         # checkout: its own transaction settles the tree, and repairing under it races its git.
         busy_note = "⚠ Not repairing the checkout now: {}. Launch again once it finishes."
@@ -1345,8 +1345,15 @@ def relaunch_after_restore() -> None:
     sys.stdout.flush()
     sys.stderr.flush()
     if sys.platform == "win32":
-        # os.execv on Windows spawns and exits, detaching the console's wait on us.
-        sys.exit(subprocess.call(argv))  # windows-footgun: ok — interactive child keeps our console
+        # os.execv on Windows spawns and exits, detaching the console's wait on us. The child must
+        # keep the launcher's job like the bootstrap relaunch does (see call_relaunched): imported from
+        # update_lock, which the recovery closure carries (RECOVERY_CLOSURE). A closure from a tree that
+        # predates the helper has none, and then a plain call is all that tree ever did.
+        try:
+            from hermes_cli.update_lock import call_relaunched
+        except ImportError:
+            sys.exit(subprocess.call(argv))  # windows-footgun: ok — interactive child keeps our console
+        sys.exit(call_relaunched(argv))
     os.execv(sys.executable, argv)
 
 

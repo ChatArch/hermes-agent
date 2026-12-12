@@ -24,6 +24,7 @@ from typing import Any, Dict, Optional, Protocol
 from hermes_constants import get_hermes_home
 
 from cron.executions import cancellable_execution
+from cron.scheduler_bookkeeping import FailedRunMarkOptions
 
 # A marker whose run was SIGKILLed before it could clean up is unreadable garbage. Canceling a
 # job is rare, so the prune rides along with the write instead of needing its own sweep.
@@ -179,11 +180,13 @@ def finish_cancelled_run(job: dict[str, Any], execution_id: str, fire_owner: Opt
 
     reason = CancelRequest(execution_id).reason
     if not scheduler.self_removal_delivery_allowed(job["id"]):
-        owner = {"expected_fire_owner": fire_owner} if fire_owner is not None else {}
+        mark_kwargs: FailedRunMarkOptions = {}
+        if fire_owner is not None:
+            mark_kwargs["expected_fire_owner"] = fire_owner
         # A stopped ladder re-run re-ran an occurrence that already counted: no second repeat slot.
-        rung = {"ladder_rung": True} if is_retry_run(job) else {}
-        scheduler.mark_job_run(
-            job["id"], False, f"Cancelled: {reason}", status="cancelled", **owner, **rung)
+        if is_retry_run(job):
+            mark_kwargs["ladder_rung"] = True
+        scheduler.mark_job_run(job["id"], False, f"Cancelled: {reason}", status="cancelled", **mark_kwargs)
     scheduler.finish_execution(execution_id, success=False, error=reason, cancelled=True)
 
 

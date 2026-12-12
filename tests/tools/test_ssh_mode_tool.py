@@ -39,7 +39,7 @@ def _session_vars(session_key=SESSION_KEY, *, thread_id="omt_thread", platform="
 
 
 def test_ssh_mode_schema_is_flat_backend_interface():
-    import toolsets
+    from tools import toolsets
     from tools.ssh_mode_tool import SSH_MODE_SCHEMA
 
     actions = SSH_MODE_SCHEMA["parameters"]["properties"]["action"]["enum"]

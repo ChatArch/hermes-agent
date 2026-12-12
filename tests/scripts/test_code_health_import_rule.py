@@ -83,3 +83,63 @@ def test_two_modules_folded_into_one_keep_their_function_level_imports(tmp_path,
         "hermes_agent/compat/moves.py": moves.format('{"tools.first": "tools.merged", "tools.second": "tools.merged"}'),
     }, capsys)
     assert code == 0, out
+
+
+_OUTSIDE = "def stays():\n    import json\n    return json\n\n\ndef leaves():\n    import shlex\n    return shlex\n"
+
+
+@pytest.mark.parametrize("arrives, blocks", [
+    ("def leaves():\n    import shlex\n    return shlex\n", False),
+    ("def leaves():\n    import shlex\n    return shlex.quote('x')\n", False),
+    ("def leaves():\n    import shlex\n    return shlex\n\n\ndef added():\n    import json\n    return json\n", True),
+])
+def test_a_function_moved_into_tools_keeps_its_function_level_import(tmp_path, capsys, arrives, blocks):
+    """The rule covers only tools/, so a function moved in from another folder brings imports the base never
+    counted there; they are the base's, and an import the move adds is new."""
+    repo, _ = _repo(tmp_path)
+    base = _commit(repo, {"mod.py": _OUTSIDE})
+    code, out = _verdict(repo, base, {"mod.py": "def stays():\n    import json\n    return json\n",
+                                      "tools/moved.py": arrives}, capsys)
+    assert code == (1 if blocks else 0), out
+
+
+@pytest.mark.parametrize("extra, blocks", [
+    ("", False),
+    ("\n\ndef copied():\n    from terminal_backends.runtime_scope import value\n    return value()\n", True),
+    ("\n\ndef added():\n    from terminal_backends.runtime_scope import extra\n    return extra()\n", True),
+])
+def test_top_level_package_move_keeps_only_existing_local_import_debt(tmp_path, capsys, extra, blocks):
+    repo, _ = _repo(tmp_path)
+    caller = "def existing():\n    from {} import value\n    return value()\n"
+    moves = {"hermes_agent/compat/moves.py":
+             'MOVES: dict[str, str] = {"tools.environments": "terminal_backends"}\n'}
+    base = _commit(repo, {"tools/caller.py": caller.format("tools.environments.scope"),
+                          "tools/environments/scope.py": "def value():\n    return 1\n"})
+    # The package moved, while this helper was renamed and expanded enough that git does
+    # not infer its individual module move. Importing the same name still follows its owner.
+    helper = "def value():\n    return 2\n\ndef extra():\n    return 3\n" + "VALUE = 0\n" * 20
+    code, out = _verdict(repo, base, {**moves, "tools/environments/scope.py": None,
+                                      "terminal_backends/runtime_scope.py": helper,
+                                      "tools/caller.py": caller.format("terminal_backends.runtime_scope") + extra}, capsys)
+    assert code == (1 if blocks else 0), out
+    assert ("PLC0415  existing" in out) is False, out
+    if blocks:
+        assert "PLC0415" in out, out
+
+
+@pytest.mark.parametrize("extra, blocks", [
+    ("", False),
+    ('\n\ndef added():\n    return subprocess.run(["python", "terminal_backends/other.py"])\n', True),
+])
+def test_top_level_package_move_keeps_filesystem_path_debt(tmp_path, capsys, extra, blocks):
+    repo, _ = _repo(tmp_path)
+    caller = 'import subprocess\n\ndef existing():\n    return subprocess.run(["python", "{}/child.py"])\n'
+    base = _commit(repo, {"tools/caller.py": caller.format("tools/environments")})
+    code, out = _verdict(repo, base, {
+        "hermes_agent/compat/moves.py":
+            'MOVES: dict[str, str] = {"tools.environments": "terminal_backends"}\n',
+        "tools/caller.py": caller.format("terminal_backends") + extra,
+    }, capsys)
+    assert code == (1 if blocks else 0), out
+    if blocks:
+        assert "HX006" in out, out

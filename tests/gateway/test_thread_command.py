@@ -111,7 +111,7 @@ async def test_thread_command_in_normal_feishu_chat_creates_thread_and_runs_prom
 
 @pytest.mark.asyncio
 async def test_thread_command_inside_existing_feishu_thread_cancel_keeps_session_unchanged():
-    from tools import slash_confirm
+    from approval import slash_confirm
 
     runner = _runner()
     event = _event("/thread restart with new plan", thread_id="omt_existing", message_id="om_restart")
@@ -138,7 +138,7 @@ async def test_thread_command_inside_existing_feishu_thread_cancel_keeps_session
 
 @pytest.mark.asyncio
 async def test_thread_command_inside_running_thread_waits_for_confirmation_before_reset():
-    from tools import slash_confirm
+    from approval import slash_confirm
 
     runner = _runner()
     event = _event("/thread restart", thread_id="omt_existing")

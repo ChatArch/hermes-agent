@@ -99,13 +99,16 @@
         "gateway/cards",
         "gateway/platforms/base.py",
         "plugins/platforms/chatarch_feishu/__init__.py",
-        "plugins/platforms/chatarch_feishu/cards.py"
+        "plugins/platforms/chatarch_feishu/cards.py",
+        "plugins/platforms/chatarch_feishu/plugin.yaml",
+        "hermes_cli/plugins_discovery.py"
       ],
       "tests": [
         "tests/plugins/test_feishu_card_plugin_tool.py",
         "tests/plugins/test_feishu_card_health_boundaries.py",
         "tests/plugins/platforms/test_chatarch_feishu_extension.py",
-        "tests/plugins/platforms/test_chatarch_feishu_cards.py"
+        "tests/plugins/platforms/test_chatarch_feishu_cards.py",
+        "tests/hermes_cli/test_plugin_companion_discovery.py"
       ]
     },
     {
@@ -132,7 +135,7 @@
         "gateway/run_notifications.py",
         "gateway/run_turn.py",
         "tools/image_source.py",
-        "tools/environments/ssh.py"
+        "terminal_backends/ssh.py"
       ],
       "tests": [
         "tests/gateway/test_remote_media_materializer.py",
