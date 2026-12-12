@@ -24,34 +24,47 @@ export function CatalogFeaturedSlider({ slides }: { slides: ReactNode[] }) {
   const [held, setHeld] = useState(false)
   const count = slides.length
 
-  const go = useCallback((next: number) => {
-    const node = track.current
+  const go = useCallback(
+    (next: number) => {
+      const node = track.current
 
-    if (!node) {return}
+      if (!node) {
+        return
+      }
 
-    const target = (next + count) % count
-    node.scrollTo({ left: target * node.clientWidth, behavior: reducedMotion() ? 'auto' : 'smooth' })
-    setIndex(target)
-  }, [count])
+      const target = (next + count) % count
+      node.scrollTo({ left: target * node.clientWidth, behavior: reducedMotion() ? 'auto' : 'smooth' })
+      setIndex(target)
+    },
+    [count]
+  )
 
   // Keep the dots honest when the user swipes or scrolls the track directly.
   const onScroll = () => {
     const node = track.current
 
-    if (node && node.clientWidth) {setIndex(Math.round(node.scrollLeft / node.clientWidth))}
+    if (node && node.clientWidth) {
+      setIndex(Math.round(node.scrollLeft / node.clientWidth))
+    }
   }
 
   useEffect(() => {
-    if (!visible || count < 2 || held || reducedMotion()) {return}
+    if (!visible || count < 2 || held || reducedMotion()) {
+      return
+    }
 
     const timer = window.setInterval(() => {
-      if (!document.hidden) {go(index + 1)}
+      if (!document.hidden) {
+        go(index + 1)
+      }
     }, SLIDE_MS)
 
     return () => window.clearInterval(timer)
   }, [count, go, held, index, visible])
 
-  if (count < 2) {return <>{slides[0]}</>}
+  if (count < 2) {
+    return <>{slides[0]}</>
+  }
 
   return (
     <div

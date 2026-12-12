@@ -189,7 +189,9 @@ it('attributes aggregate schedules to each profile without crossing explicit mac
   // An explicit local snapshot must not borrow the currently viewed remote connection.
   await act(() => commitCronJobsRequest(beginCronJobsRequest('\u0000all'), [running]))
   expect([...result.current.keys()]).toEqual(['local'])
-  await act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...failed, profile: undefined }]))
+  await act(() =>
+    commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...failed, profile: undefined }])
+  )
   expect(result.current.size).toBe(0)
   act(() => setCronJobs([failed]))
   expect(result.current.size).toBe(0)
@@ -227,7 +229,9 @@ it('alerts on execution or delivery failure, but lets the current run supersede 
     { latest_execution: running },
     { latest_execution: { id: 'refused', status: 'failed' }, live_execution: running }
   ]) {
-    await act(() => commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...job, ...stale, ...execution }]))
+    await act(() =>
+      commitCronJobsRequest(beginCronJobsRequest('gateway-b\u0000all'), [{ ...job, ...stale, ...execution }])
+    )
     expect([...result.current.entries()]).toEqual([
       ['gateway-b', { kind: 'running', since: Date.parse(running.claimed_at) }]
     ])

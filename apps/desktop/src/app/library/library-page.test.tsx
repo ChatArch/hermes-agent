@@ -44,11 +44,13 @@ beforeEach(() => {
   vi.stubGlobal('hermesDesktop', {
     readFileText: vi.fn().mockResolvedValue({ path: '/out/brief.md', text: '# Brief\n\nLaunch checklist ready.' }),
     saveGatewayFile: vi.fn().mockResolvedValue({ saved: true }),
-    api: vi.fn().mockImplementation((req: { path?: string }) =>
-      req?.path?.includes('/api/fs/read-text')
-        ? Promise.resolve({ path: '/out/brief.md', text: '# Brief\n\nLaunch checklist ready.' })
-        : Promise.resolve('data:image/png;base64,AA==')
-    )
+    api: vi
+      .fn()
+      .mockImplementation((req: { path?: string }) =>
+        req?.path?.includes('/api/fs/read-text')
+          ? Promise.resolve({ path: '/out/brief.md', text: '# Brief\n\nLaunch checklist ready.' })
+          : Promise.resolve('data:image/png;base64,AA==')
+      )
   })
 })
 
@@ -114,7 +116,9 @@ it('steps through an image preview with the arrows, enlarges it, and Escape clos
 
   fireEvent.keyDown(dialog, { key: 'Escape' })
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-  await waitFor(() => expect(window.document.activeElement).toBe(screen.getByRole('button', { name: 'Open full size' })))
+  await waitFor(() =>
+    expect(window.document.activeElement).toBe(screen.getByRole('button', { name: 'Open full size' }))
+  )
 
   fireEvent.keyDown(screen.getByRole('button', { name: 'Open full size' }), { key: 'Escape' })
   expect(screen.queryByText(/of 30$/)).toBeNull()

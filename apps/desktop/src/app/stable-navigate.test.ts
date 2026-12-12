@@ -24,7 +24,9 @@ it('keeps synchronous navigation immediate and forwards route options and histor
 
 it('reports synchronous and asynchronous navigation failures without an unhandled rejection', async () => {
   const failure = new Error('route unavailable')
-  const throwing = vi.fn(() => { throw failure }) as unknown as NavigateFunction
+  const throwing = vi.fn(() => {
+    throw failure
+  }) as unknown as NavigateFunction
   const rejecting = vi.fn(() => Promise.reject(failure)) as unknown as NavigateFunction
 
   expect(() => navigateWithFeedback(throwing, '/settings')).not.toThrow()
