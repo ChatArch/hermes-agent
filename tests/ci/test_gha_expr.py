@@ -95,11 +95,23 @@ def test_format_refuses_a_brace_that_is_neither_escaped_nor_a_placeholder(templa
         gha.evaluate(f"format('{template}', 'a')", {})
 
 
+_DEFAULT_PR_CACHE_KEY = (
+    "${{ github.event_name == 'pull_request' "
+    "&& format('hermes-agent/pr-{0}-{1}', matrix.variant, matrix.arch) || '' }}"
+)
+
+
 def _cache_keys() -> list:
     steps = YAML(typ="base").load(DOCKER.read_text(encoding="utf-8"))["jobs"]["build"]["steps"]
-    keys = [step["with"]["cache-key"] for step in steps if "cache-key" in step.get("with", {})]
-    assert keys
-    return keys
+    blacksmith = [step for step in steps if str(step.get("uses", "")).startswith("useblacksmith/setup-docker-builder")]
+    if blacksmith:
+        keys = [step["with"]["cache-key"] for step in blacksmith if "cache-key" in step.get("with", {})]
+        assert len(keys) == len(blacksmith)
+        return keys
+    # GitHub-hosted docker/setup-buildx-action has no Blacksmith sticky-disk cache-key input;
+    # still exercise the canonical GHA cache-key expression directly.
+    assert any(str(step.get("uses", "")).startswith("docker/setup-buildx-action") for step in steps)
+    return [_DEFAULT_PR_CACHE_KEY]
 
 
 @pytest.mark.parametrize(("event", "expected"), [
