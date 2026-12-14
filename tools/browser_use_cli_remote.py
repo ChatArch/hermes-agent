@@ -76,7 +76,7 @@ def effective_browser_backend(task_id):
 
 def browser_exec_ssh(code, session, timeout, task_id, local=False):
     from tools import browser_use_cli as browser  # health: allow PLC0415 -- breaks tools import cycle
-    from tools.file_tools import _get_file_ops  # health: allow PLC0415 -- breaks tools import cycle
+    from tools.builtin.files.tool import _get_file_ops  # health: allow PLC0415 -- breaks tools import cycle
     from tools.terminal_tool import _resolve_container_task_id  # health: allow PLC0415 -- breaks tools import cycle
 
     cfg = browser._read_browser_cfg()

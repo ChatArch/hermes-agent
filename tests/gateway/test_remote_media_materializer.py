@@ -359,7 +359,8 @@ def test_materializer_recreates_bound_ssh_env_when_active_env_was_cleaned(
     monkeypatch, tmp_path,
 ):
     from gateway.media_materializer import materialize_response_media
-    from tools import file_tools, terminal_tool
+    from tools import terminal_tool
+    from tools.builtin.files import tool as file_tools
 
     env = _FakeRemoteEnvironment()
     looked_up = []
@@ -403,7 +404,8 @@ def test_materializer_recreates_bound_ssh_env_when_active_env_was_cleaned(
 
 def test_materializer_does_not_create_env_for_unbound_ssh_alias(monkeypatch, tmp_path):
     from gateway.media_materializer import materialize_response_media
-    from tools import file_tools, terminal_tool
+    from tools import terminal_tool
+    from tools.builtin.files import tool as file_tools
 
     created_for = []
 

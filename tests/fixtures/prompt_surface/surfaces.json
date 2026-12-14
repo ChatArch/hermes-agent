@@ -3,7 +3,7 @@
     "prompt_tokens": {
       "context": 134,
       "stable": 1836,
-      "volatile": 1290
+      "volatile": 1269
     },
     "tool_tokens": 10368,
     "tools": [
@@ -35,7 +35,7 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1225,
-      "volatile": 1290
+      "volatile": 1269
     },
     "tool_tokens": 10368,
     "tools": [
@@ -67,7 +67,7 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1646,
-      "volatile": 1289
+      "volatile": 1268
     },
     "tool_tokens": 10368,
     "tools": [
@@ -99,7 +99,7 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 2420,
-      "volatile": 1286
+      "volatile": 1265
     },
     "tool_tokens": 10449,
     "tools": [
@@ -131,7 +131,7 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1225,
-      "volatile": 1290
+      "volatile": 1269
     },
     "tool_tokens": 10368,
     "tools": [
@@ -163,7 +163,7 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1018,
-      "volatile": 1290
+      "volatile": 1269
     },
     "tool_tokens": 10368,
     "tools": [
@@ -195,7 +195,7 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1552,
-      "volatile": 1291
+      "volatile": 1270
     },
     "tool_tokens": 11024,
     "tools": [
@@ -228,7 +228,7 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1244,
-      "volatile": 1291
+      "volatile": 1270
     },
     "tool_tokens": 10368,
     "tools": [
@@ -260,7 +260,7 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1330,
-      "volatile": 1291
+      "volatile": 1270
     },
     "tool_tokens": 10368,
     "tools": [

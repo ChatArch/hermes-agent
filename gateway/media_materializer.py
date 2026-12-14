@@ -195,7 +195,7 @@ def _bound_materialization_env(
         if not _task_overrides_match_ssh_alias(candidate_task_id, ssh_alias):
             continue
         try:
-            from tools.file_tools import _get_file_ops
+            from tools.builtin.files.tool import _get_file_ops
 
             file_ops = _get_file_ops(candidate_task_id)
             candidate_env = getattr(file_ops, "env", None)

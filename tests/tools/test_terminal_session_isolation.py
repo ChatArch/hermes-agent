@@ -14,7 +14,7 @@ def setup_function():
         terminal_tool._active_environments.clear()
         terminal_tool._last_activity.clear()
     try:
-        from tools.file_tools import clear_file_ops_cache
+        from tools.builtin.files.tool import clear_file_ops_cache
 
         clear_file_ops_cache()
     except Exception:
@@ -27,7 +27,7 @@ def teardown_function():
         terminal_tool._active_environments.clear()
         terminal_tool._last_activity.clear()
     try:
-        from tools.file_tools import clear_file_ops_cache
+        from tools.builtin.files.tool import clear_file_ops_cache
 
         clear_file_ops_cache()
     except Exception:
@@ -359,7 +359,7 @@ def test_compaction_session_id_rotation_keeps_same_gateway_session_env(monkeypat
 
 def test_terminal_file_and_code_execution_share_session_environment(monkeypatch):
     from tools import code_execution_tool as code_exec
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
 
     created: list[str] = []
 
@@ -435,7 +435,7 @@ def test_session_key_ssh_override_drives_terminal_file_code_without_transcript_r
     local session-derived environment.
     """
     from tools import code_execution_tool as code_exec
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
 
     created: list[dict] = []
 
