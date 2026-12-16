@@ -422,6 +422,7 @@ Some internal modules moved to the package that owns their work. Pinned catalog 
 | `tools.environments.path_utils` | `terminal_backends.path_utils` |
 | `tools.environments.remote_common` | `terminal_backends.remote_common` |
 | `tools.file_tools_paths` | `terminal_backends.workspace_paths` |
+| `tools.fuzzy_match` | `tools.builtin.files.fuzzy` |
 | `tools.hook_output_spill` | `agent.hook_output_spill` |
 | `tools.interrupt` | `tools.context` |
 | `tools.mcp_oauth_manager` | `tools.mcp.auth.coordinator` |
@@ -431,6 +432,7 @@ Some internal modules moved to the package that owns their work. Pinned catalog 
 | `tools.mcp_tool_handlers` | `tools.mcp.handlers` |
 | `tools.mcp_tool_schema` | `tools.mcp.schema` |
 | `tools.mcp_tool_scope` | `tools.mcp.models` |
+| `tools.patch_parser` | `tools.builtin.files.v4a` |
 | `tools.path_security` | `utils.path_safety` |
 | `tools.process_registry` | `terminal_backends.process_registry` |
 | `tools.process_registry_awaiting` | `agent.completion_notices.awaiting` |
@@ -1969,7 +1971,7 @@ Every name in `hermes_cli.plugins.VALID_HOOKS` has at least one core fire site. 
 | `pre_gateway_dispatch` | `gateway/run_inbound_hooks.py` `GatewayInboundHooksMixin._hm_pre_gateway_dispatch_hook`; webhook and relay ingress: `gateway/platforms/webhook_ingress.py` `_admit_once` |
 | `post_gateway_admission` | `gateway/run_inbound_consumer.py` `run_post_admission_hook`; `gateway/platforms/webhook_ingress.py` `_admit_once` |
 | `agent_loop_stopped` | `gateway/run_agent_cache.py` `GatewayAgentCacheMixin._interrupt_and_clear_session`; `tui_gateway/session_lifecycle.py` `_interrupt_session_turn` |
-| `pre_approval_request` / `post_approval_response` | `approval/context.py` `_fire_approval_hook`, called from `approval/gate.py`, `approval/prompt.py`, `approval/gateway_wait.py`, `approval/smart.py` and `tools/file_tools_write_guards.py` |
+| `pre_approval_request` / `post_approval_response` | `approval/context.py` `_fire_approval_hook`, called from `approval/gate.py`, `approval/prompt.py`, `approval/gateway_wait.py`, `approval/smart.py` and `tools/builtin/files/guards.py` |
 | `on_human_input_request` / `on_human_input_resolved` | `approval/human_input_hooks.py` `human_input_request` |
 | `on_session_prompt` / `on_session_prompt_settled` | `gateway/session_prompt_hooks.py`, called from `gateway/session_authority.py` `SessionAuthority.register_approval` / `register_clarify`, `gateway/session_pending_controls.py` (a prompt leaving `PendingControls.pending`) and `gateway/session_server_requests.py` `_ask` |
 | `on_room_member_activity` | `tui_gateway/hosted_room_member_activity.py` `emit_room_member_activity` |

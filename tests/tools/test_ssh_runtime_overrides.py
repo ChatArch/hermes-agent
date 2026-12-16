@@ -100,7 +100,7 @@ def test_register_changed_ssh_override_evicts_live_environment(monkeypatch):
 
 
 def test_file_tools_create_ssh_environment_from_task_override(monkeypatch):
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
     from tools import terminal_tool as tt
 
     captured = {}

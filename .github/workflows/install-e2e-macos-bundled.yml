@@ -7,6 +7,10 @@ on:
         description: Commit to test and build. Empty keeps the triggering commit.
         type: string
         default: ''
+      tested-commit:
+        description: 'Retry only (release.py retry --test-ref): check out this test overlay (the release commit with only tests/ replaced) for the test code. The package identity stays `commit`.'
+        type: string
+        default: ''
       install-method:
         description: Expected to be packaged-app.
         required: true
@@ -50,7 +54,8 @@ jobs:
   bundled-e2e:
     name: macOS packaged bundle (open-app-update)
     if: inputs.install-method == 'packaged-app' && inputs.update-method == 'open-app-update'
-    runs-on: macos-15
+    # Repository variable MACOS_E2E_RUNNER moves this leg to an alternate macOS runner when needed.
+    runs-on: ${{ vars.MACOS_E2E_RUNNER || 'macos-15' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
       - name: Reject an unsupported bundle architecture
@@ -65,19 +70,41 @@ jobs:
 
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a  # v1
         with:
-          ref: ${{ inputs.commit || github.sha }}
+          ref: ${{ inputs.tested-commit || inputs.commit || github.sha }}
 
+      # Healthy setup takes about a minute; a runner whose network hangs fails this try in
+      # minutes and gets one more, instead of sitting until the job timeout.
       - name: Set up driver tools only
+        id: setup
+        continue-on-error: true
+        timeout-minutes: 8
         uses: ./.github/actions/setup-pm
-        with:
+        with: &driver-tools
           toolchain: all
           packages: ffmpeg
           cache: false
           cache-python: false
           cache-node: false
 
+      - name: Retry driver tool setup
+        if: steps.setup.outcome == 'failure'
+        timeout-minutes: 8
+        uses: ./.github/actions/setup-pm
+        with: *driver-tools
+
+      # Two bounded steps, like the tool setup above: a hung first install is stopped at its
+      # timeout and the retry still gets its own full window.
       - name: Install locked chat driver dependencies
+        id: driver_deps
         shell: bash
+        continue-on-error: true
+        timeout-minutes: 6
+        run: just js-install-tests
+
+      - name: Retry the chat driver dependencies
+        if: steps.driver_deps.outcome == 'failure'
+        shell: bash
+        timeout-minutes: 6
         run: just js-install-tests
 
       - name: Start screen recording

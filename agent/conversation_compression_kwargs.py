@@ -8,7 +8,8 @@ from typing import Any, Optional
 
 def _supported_compression_kwargs(
     compress_fn: Any, *, current_tokens: Optional[int], focus_topic: Optional[str], force: bool,
-    memory_context: str, bypass_cooldown: bool = False, local_fallback_only: bool = False,
+    memory_context: str, bypass_cooldown: bool = False, fresh_summary: bool = False,
+    local_fallback_only: bool = False,
 ) -> dict:
     """Return only compression kwargs accepted by an engine callable.
     Inspecting first keeps older plugin signatures compatible without catching ``TypeError`` and running a
@@ -16,6 +17,8 @@ def _supported_compression_kwargs(
     candidates = {"current_tokens": current_tokens, "focus_topic": focus_topic, "force": force}
     if bypass_cooldown:
         candidates["bypass_cooldown"] = True
+    if fresh_summary:
+        candidates["fresh_summary"] = True
     if memory_context:
         candidates["memory_context"] = memory_context
     if local_fallback_only:

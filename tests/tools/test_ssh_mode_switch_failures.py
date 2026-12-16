@@ -143,7 +143,8 @@ def test_managed_route_never_returns_an_unstamped_cached_env(bound_session, monk
 @pytest.mark.parametrize("consumer", ["file", "code"])
 def test_other_creators_cannot_publish_an_old_route(bound_session, monkeypatch, consumer):
     from types import SimpleNamespace
-    from tools import file_tools, code_execution_tool
+    from tools import code_execution_tool
+    from tools.builtin.files import tool as file_tools
     from terminal_backends import backends as terminal_tool_backends
 
     assert _call("candidate").get("ok") is True
@@ -255,7 +256,8 @@ def test_successful_local_status_fields_agree(bound_session):
 @pytest.mark.parametrize("cwd_case", ["new_backend", "continued_session"])
 def test_all_cold_consumers_agree_on_effective_cwd(bound_session, monkeypatch, first, cwd_case):
     from types import SimpleNamespace
-    from tools import file_tools, code_execution_tool
+    from tools import code_execution_tool
+    from tools.builtin.files import tool as file_tools
     from terminal_backends import lifecycle as terminal_tool_lifecycle, backends as terminal_tool_backends
 
     config = {**terminal_tool._get_env_config(), "cwd": "/global"}
@@ -292,7 +294,8 @@ def test_all_cold_consumers_agree_on_effective_cwd(bound_session, monkeypatch, f
 @pytest.mark.parametrize("consumer", ["file", "code", "ensure"])
 def test_cwd_change_during_creation_cannot_publish_old_config(bound_session, monkeypatch, consumer):
     from types import SimpleNamespace
-    from tools import file_tools, code_execution_tool
+    from tools import code_execution_tool
+    from tools.builtin.files import tool as file_tools
     from terminal_backends import lifecycle as terminal_tool_lifecycle, backends as terminal_tool_backends
     assert _call("candidate")["ok"] is True
     def create(*args, **kwargs):
@@ -316,7 +319,8 @@ def test_cwd_change_during_creation_cannot_publish_old_config(bound_session, mon
 @pytest.mark.parametrize("consumer", ["terminal", "file", "code"])
 @pytest.mark.parametrize("requested", ["candidate", "local"])
 def test_partial_apply_blocks_real_consumer_entrypoints(bound_session, monkeypatch, tmp_path, consumer, requested):
-    from tools import file_tools, code_execution_tool
+    from tools import code_execution_tool
+    from tools.builtin.files import tool as file_tools
     from gateway.ssh_switch_store import SshStateUnavailable
     original = terminal_tool.clear_task_env_overrides if requested == "local" else terminal_tool.register_task_env_overrides
     method = "clear_task_env_overrides" if requested == "local" else "register_task_env_overrides"

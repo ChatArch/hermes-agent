@@ -16,7 +16,9 @@ Exit 0 = listed, 1 = not a merge commit or a non-data path in an entry PR, other
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -64,11 +66,15 @@ def main(argv: list[str] | None = None) -> int:
     if outside:
         head_ref = os.environ.get("GITHUB_HEAD_REF", "").strip()
         if head_ref.startswith("sync/official-"):
-            from pathlib import Path
-            try:
-                from scripts.ci.catalog_import import CatalogImportError, verify_imported_entries
-            except ImportError:
-                from catalog_import import CatalogImportError, verify_imported_entries
+            helper_path = Path(__file__).resolve().with_name("catalog_import.py")
+            spec = importlib.util.spec_from_file_location("catalog_import", helper_path)
+            if spec is None or spec.loader is None:
+                print(f"::error::catalog admission: unable to load {helper_path}")
+                return 1
+            helper_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(helper_mod)
+            CatalogImportError = helper_mod.CatalogImportError
+            verify_imported_entries = helper_mod.verify_imported_entries
             try:
                 mode, verified_entries = verify_imported_entries(
                     Path.cwd(), base="HEAD^1", tree="HEAD", pr_head="HEAD^2", head_ref=head_ref,

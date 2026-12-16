@@ -827,7 +827,6 @@ def _confine_source_images(image_url, reference_image_urls, task_id, *, permitte
         if isinstance(reference_image_urls, (list, tuple)):
             reference_image_urls = [local_source_spelling(r) for r in reference_image_urls]
         return local_source_spelling(image_url), reference_image_urls, None
-    from model_tools import _run_async  # health: allow PLC0415 -- lazy image_source import
     from tools.image_source import ImageResolutionError, resolve_local_source_to_data_url  # health: allow PLC0415 -- breaks tools import cycle
 
     def resolve(ref):
