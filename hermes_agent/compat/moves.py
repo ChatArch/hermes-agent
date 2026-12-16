@@ -116,4 +116,7 @@ MOVES: dict[str, str] = {
     "tools.file_operations_lint": "tools.builtin.files.lint",
     "tools.file_tools": "tools.builtin.files.tool",
     "tools.file_tools_write_guards": "tools.builtin.files.guards",
+    # Lazy imports: corpus-open checks loose matches; agent-station and clotho inspect patch targets.
+    "tools.fuzzy_match": "tools.builtin.files.fuzzy",
+    "tools.patch_parser": "tools.builtin.files.v4a",
 }

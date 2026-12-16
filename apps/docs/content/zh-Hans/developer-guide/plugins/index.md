@@ -35,6 +35,10 @@ Hermes 有多种不同的可插拔接口——有些使用 Python `register_*` A
 查看完整的[可插拔接口表](../../user-guide/features/plugins.md#可插拔接口--各场景对应文档)，获取每种扩展接口的汇总视图，包括配置驱动（TTS、STT、MCP、shell 钩子）和放入目录（网关钩子）两种方式。
 :::
 
+## 目录插件的补丁工具兼容性
+
+为兼容目录中已固定版本的插件，`tools.patch_parser` 和 `tools.fuzzy_match` 仍可导入，分别指向核心使用的 `tools.builtin.files.v4a` 和 `tools.builtin.files.fuzzy`。这些是内部模块，不属于公开插件 API。
+
 ## `hermes_state` 已弃用：改用存储接口
 
 会话存储位于存储接口之后：`persistence/` 中的类型化契约，以及唯一入口 `persistence_assembly`。`SessionDB` 类和 `hermes_state_*` 模块已移除。为外部插件保留的 `hermes_state` 是一个临时兼容模块，遵循英文版插件指南中的弃用政策（Deprecation policy）。它把下表中的名称转发到存储接口，自身不含 SQL，也不持有数据库连接。

@@ -422,6 +422,7 @@ Some internal modules moved to the package that owns their work. Pinned catalog 
 | `tools.environments.path_utils` | `terminal_backends.path_utils` |
 | `tools.environments.remote_common` | `terminal_backends.remote_common` |
 | `tools.file_tools_paths` | `terminal_backends.workspace_paths` |
+| `tools.fuzzy_match` | `tools.builtin.files.fuzzy` |
 | `tools.hook_output_spill` | `agent.hook_output_spill` |
 | `tools.interrupt` | `tools.context` |
 | `tools.mcp_oauth_manager` | `tools.mcp.auth.coordinator` |
@@ -431,6 +432,7 @@ Some internal modules moved to the package that owns their work. Pinned catalog 
 | `tools.mcp_tool_handlers` | `tools.mcp.handlers` |
 | `tools.mcp_tool_schema` | `tools.mcp.schema` |
 | `tools.mcp_tool_scope` | `tools.mcp.models` |
+| `tools.patch_parser` | `tools.builtin.files.v4a` |
 | `tools.path_security` | `utils.path_safety` |
 | `tools.process_registry` | `terminal_backends.process_registry` |
 | `tools.process_registry_awaiting` | `agent.completion_notices.awaiting` |
