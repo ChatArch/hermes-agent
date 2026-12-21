@@ -1,7 +1,8 @@
 import type { HermesConnection } from '@/global'
 import { withTimeout } from '@/lib/with-timeout'
 import { resetBackgroundPollingGuard } from '@/store/composer-status'
-import { gatewayActivationEpoch, liveSecondaryConnectionIds, liveSecondaryGatewayScopes } from '@/store/gateway'
+import { gatewayActivationEpoch } from '@/store/gateway'
+import { liveSecondaryConnectionIds, liveSecondaryGatewayScopes } from '@/store/gateway-live-secondaries'
 import { reconcileBusyStatesOnReconnect, resetTileRuntimeBindings } from '@/store/session-states'
 
 function wsUrlOrigin(url: string): null | string {

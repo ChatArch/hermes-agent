@@ -10,7 +10,7 @@ import base64
 import json
 from pathlib import Path
 
-from tools.file_operations_common import PatchResult, ReadResult, SearchMatch, SearchResult, WriteResult
+from tools.builtin.files.models import PatchResult, ReadResult, SearchMatch, SearchResult, WriteResult
 
 
 class _RecordingFileOps:
@@ -67,9 +67,7 @@ def _install_common_stubs(monkeypatch, file_tools, requested, host_resolved, ops
 
     monkeypatch.setattr(file_tools, "_resolve_path_for_task", fake_resolve)
     monkeypatch.setattr(file_tools, "_get_file_ops", lambda task_id="default": ops)
-    monkeypatch.setattr(file_tools, "_check_file_staleness", lambda *args, **kwargs: None)
     monkeypatch.setattr(file_tools, "_path_resolution_warning", lambda *args, **kwargs: None)
-    monkeypatch.setattr(file_tools, "_update_read_timestamp", lambda *args, **kwargs: None)
     monkeypatch.setattr(file_tools.file_state, "check_stale", lambda *args, **kwargs: None)
     monkeypatch.setattr(file_tools.file_state, "note_write", lambda *args, **kwargs: None)
 
@@ -99,7 +97,7 @@ def _configure_system_ssh_backend(monkeypatch):
 
 def test_read_file_ssh_session_passes_backend_path_not_host_resolved(monkeypatch):
     """read_file must send backend paths to SSH file operations."""
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
     from tools import terminal_tool
 
     task_id = "ssh-read-session"
@@ -122,7 +120,7 @@ def test_read_file_ssh_session_passes_backend_path_not_host_resolved(monkeypatch
 
 def test_read_file_ssh_missing_binary_reports_backend_not_found(monkeypatch):
     """A remote suffix must not preempt the backend's existence result."""
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
     from tools import terminal_tool
 
     task_id = "ssh-read-missing-binary"
@@ -150,8 +148,8 @@ def test_read_file_ssh_missing_binary_reports_backend_not_found(monkeypatch):
 
 def test_read_file_ssh_session_docx_skips_host_document_extraction(monkeypatch, tmp_path):
     """Remote structured documents must not be opened/extracted from the host filesystem."""
-    from tools import file_tools
-    from tools import read_extract
+    from tools.builtin.files import tool as file_tools
+    from tools.builtin.files import extract as read_extract
     from tools import terminal_tool
 
     task_id = "ssh-read-session-docx"
@@ -195,7 +193,7 @@ def test_read_file_ssh_session_docx_skips_host_document_extraction(monkeypatch, 
 
 def test_read_file_ssh_session_repeated_read_does_not_use_host_mtime_dedup(monkeypatch, tmp_path):
     """Remote repeated reads must call backend again instead of trusting host shadow mtimes."""
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
     from tools import terminal_tool
 
     task_id = "ssh-read-session-repeat"
@@ -211,7 +209,7 @@ def test_read_file_ssh_session_repeated_read_does_not_use_host_mtime_dedup(monke
         second = json.loads(file_tools.read_file_tool(requested, offset=1, limit=5, task_id=task_id))
     finally:
         terminal_tool.clear_task_env_overrides(task_id)
-        from tools.file_tools_read_tracking import reset_file_dedup
+        from tools.builtin.files.tracking import reset_file_dedup
         reset_file_dedup(task_id)
         file_tools.clear_file_ops_cache(task_id)
 
@@ -224,7 +222,7 @@ def test_read_file_ssh_session_repeated_read_does_not_use_host_mtime_dedup(monke
 
 def test_search_files_ssh_session_passes_backend_path_not_host_resolved(monkeypatch):
     """search_files must search backend paths under SSH session overrides."""
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
     from tools import terminal_tool
 
     task_id = "ssh-search-session"
@@ -260,7 +258,7 @@ def test_search_files_ssh_session_passes_backend_path_not_host_resolved(monkeypa
 
 def test_read_file_ssh_session_keeps_relative_backend_path(monkeypatch):
     """read_file keeps relative backend paths under SSH session overrides."""
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
     from tools import terminal_tool
 
     task_id = "ssh-read-session-relative"
@@ -283,7 +281,7 @@ def test_read_file_ssh_session_keeps_relative_backend_path(monkeypatch):
 
 def test_search_files_ssh_session_keeps_relative_backend_path(monkeypatch):
     """search_files keeps relative backend paths under SSH session overrides."""
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
     from tools import terminal_tool
 
     task_id = "ssh-search-session-relative"
@@ -306,7 +304,7 @@ def test_search_files_ssh_session_keeps_relative_backend_path(monkeypatch):
 
 def test_write_file_system_ssh_backend_passes_backend_path_not_host_resolved(monkeypatch):
     """The original system-level terminal SSH backend has the same path contract."""
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
 
     requested = "/home/rex/work/report.md"
     host_resolved = "/System/Volumes/Data/home/rex/work/report.md"
@@ -324,7 +322,7 @@ def test_write_file_system_ssh_backend_passes_backend_path_not_host_resolved(mon
 
 def test_patch_replace_system_ssh_backend_passes_backend_path_not_host_resolved(monkeypatch):
     """replace-mode patch also follows system-level terminal SSH backend paths."""
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
 
     requested = "/home/rex/work/report.md"
     host_resolved = "/System/Volumes/Data/home/rex/work/report.md"
@@ -350,7 +348,7 @@ def test_patch_replace_system_ssh_backend_passes_backend_path_not_host_resolved(
 
 def test_write_file_system_ssh_backend_keeps_relative_backend_path(monkeypatch):
     """System-level terminal SSH resolves display lexically but writes relative backend path."""
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
 
     requested = "report.md"
     host_resolved = "/System/Volumes/Data/home/rex/work/report.md"
@@ -369,7 +367,7 @@ def test_write_file_system_ssh_backend_keeps_relative_backend_path(monkeypatch):
 
 def test_patch_replace_system_ssh_backend_keeps_relative_backend_path(monkeypatch):
     """System-level terminal SSH patch keeps relative backend path for shell I/O."""
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
 
     requested = "report.md"
     host_resolved = "/System/Volumes/Data/home/rex/work/report.md"
@@ -396,7 +394,7 @@ def test_patch_replace_system_ssh_backend_keeps_relative_backend_path(monkeypatc
 
 def test_write_file_ssh_session_passes_backend_path_not_host_resolved(monkeypatch):
     """write_file must not pass local/macOS-resolved paths to an SSH backend."""
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
     from tools import terminal_tool
 
     task_id = "ssh-write-session"
@@ -420,7 +418,7 @@ def test_write_file_ssh_session_passes_backend_path_not_host_resolved(monkeypatc
 
 def test_patch_replace_ssh_session_passes_backend_path_not_host_resolved(monkeypatch):
     """replace-mode patch must edit the backend path under SSH Mode."""
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
     from tools import terminal_tool
 
     task_id = "ssh-patch-session"
@@ -453,7 +451,7 @@ def test_patch_replace_ssh_session_passes_backend_path_not_host_resolved(monkeyp
 
 def test_write_file_ssh_session_keeps_relative_backend_path(monkeypatch):
     """Section/session SSH Mode resolves display lexically but writes relative backend path."""
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
     from tools import terminal_tool
 
     task_id = "ssh-write-session-relative"
@@ -478,7 +476,7 @@ def test_write_file_ssh_session_keeps_relative_backend_path(monkeypatch):
 
 def test_patch_replace_ssh_session_keeps_relative_backend_path(monkeypatch):
     """Section/session SSH Mode patch keeps relative backend path for shell I/O."""
-    from tools import file_tools
+    from tools.builtin.files import tool as file_tools
     from tools import terminal_tool
 
     task_id = "ssh-patch-session-relative"

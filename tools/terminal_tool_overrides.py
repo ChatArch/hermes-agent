@@ -88,7 +88,7 @@ def evict_environments_for_keys(
             if env is not None:
                 evicted.append(env)
     try:
-        from tools.file_tools import clear_file_ops_cache  # health: allow PLC0415 -- breaks terminal/file_tools cycle
+        from tools.builtin.files.tool import clear_file_ops_cache  # health: allow PLC0415 -- breaks terminal/file_tools cycle
         for key in keys:
             clear_file_ops_cache(key)
     except Exception:

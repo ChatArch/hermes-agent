@@ -66,7 +66,10 @@ def _official_import_parent(repo: Path, base: str, pr_head: str, head_ref: str) 
     if not _SYNC_REF.fullmatch(head_ref):
         return None
     _, parents, subject = candidates[0]
-    declared = _MERGE_SUBJECT.fullmatch(subject).group(1)
+    match = _MERGE_SUBJECT.fullmatch(subject)
+    if match is None:
+        return None
+    declared = match.group(1)
     if parents[1] != declared:
         raise CatalogImportError("official merge subject does not match its second parent")
     return parents[1]
